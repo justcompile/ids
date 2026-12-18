@@ -375,7 +375,7 @@ pub fn write_pcap(path: &Path, opts: &SynthOptions) -> anyhow::Result<SynthSumma
     let mut w = PcapWriter::new(BufWriter::new(file))?;
     for (t, data) in &frames {
         let ts = Duration::from_secs_f64(*t);
-        w.write_packet(&PcapPacket::new(ts, data.len() as u32, data))?;
+        w.write_packet(&PcapPacket::new(ts, data.len() as u32, data)?)?;
     }
     Ok(summary)
 }
