@@ -256,7 +256,7 @@ Requires Rust 1.89 or newer (`rust-version` in `Cargo.toml`); on Linux, live cap
 |---|---|---|
 | `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, and a build plus smoke test without libpcap |
 | `security.yml` | dependency changes, Mondays | `cargo audit` against the RustSec advisory database |
-| `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64 and macOS arm64 archives with checksums, publishes a GitHub release |
+| `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64, Linux arm64 and macOS arm64 archives with checksums, publishes a GitHub release |
 
 Dependabot opens weekly grouped PRs for Cargo dependencies and GitHub Actions. To cut a release, bump `version` in `Cargo.toml`, then `git tag v0.2.0 && git push --tags`.
 
