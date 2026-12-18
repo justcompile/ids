@@ -30,7 +30,7 @@ crossbeam-channel = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 etherparse = "0.16"
-pcap-file = "2.0"
+pcap-file = "3.0"
 pcap = "2"
 sysinfo = "0.40"
 walkdir = "2"
