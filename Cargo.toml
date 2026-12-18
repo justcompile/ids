@@ -40,8 +40,10 @@ ureq = { version = "2", features = ["json"] }
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = { version = "0.3", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = "3"
+libc = "0.2"
 gethostname = "0.5"
 tempfile = "3"
 
