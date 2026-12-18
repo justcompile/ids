@@ -108,11 +108,20 @@ pub struct Packet {
     pub ttl: u8,
     /// Bytes on the wire (original length, not the captured length).
     pub wire_len: usize,
+    /// Captured payload; shorter than what was sent if the capture cut the
+    /// packet (snaplen). See [`payload_len`](Self::payload_len).
     pub payload: Vec<u8>,
+    /// Payload bytes that were on the wire but not captured.
+    pub payload_missing: usize,
     pub app: AppLayer,
 }
 
 impl Packet {
+    /// Payload size on the wire, including bytes the capture cut off.
+    pub fn payload_len(&self) -> usize {
+        self.payload.len() + self.payload_missing
+    }
+
     pub fn ts_secs(&self) -> f64 {
         ids_core::util::ts_secs(self.ts)
     }

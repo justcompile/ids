@@ -3,7 +3,7 @@
 use crate::packet::{AppLayer, Packet, TcpFlags, Transport};
 use crate::{dns, http};
 use chrono::{DateTime, Utc};
-use etherparse::{NetSlice, SlicedPacket, TransportSlice};
+use etherparse::{LaxNetSlice, LaxSlicedPacket, NetSlice, SlicedPacket, TransportSlice};
 use std::net::IpAddr;
 
 /// Link-layer framing of captured data.
@@ -37,44 +37,25 @@ impl LinkType {
 /// Decodes one captured frame. Returns `None` for non-IP traffic (ARP, STP...)
 /// and for frames too damaged to parse.
 pub fn decode(link: LinkType, ts: DateTime<Utc>, data: &[u8], wire_len: usize) -> Option<Packet> {
-    let sliced = match link {
-        LinkType::Ethernet => SlicedPacket::from_ethernet(data).ok()?,
-        LinkType::RawIp => SlicedPacket::from_ip(data).ok()?,
-        LinkType::Null => SlicedPacket::from_ip(data.get(4..)?).ok()?,
+    let (data_l3, is_eth) = match link {
+        LinkType::Ethernet => (data, true),
+        LinkType::RawIp => (data, false),
+        LinkType::Null => (data.get(4..)?, false),
         LinkType::LinuxSll | LinkType::LinuxSll2 => {
             let (proto_off, hdr_len) = if link == LinkType::LinuxSll { (14, 16) } else { (0, 20) };
             let proto = u16::from_be_bytes([*data.get(proto_off)?, *data.get(proto_off + 1)?]);
             if proto != 0x0800 && proto != 0x86DD {
                 return None;
             }
-            SlicedPacket::from_ip(data.get(hdr_len..)?).ok()?
+            (data.get(hdr_len..)?, false)
         }
     };
-
-    let (src_ip, dst_ip, ttl, ip_proto, ip_payload): (IpAddr, IpAddr, u8, u8, &[u8]) = match &sliced.net {
-        Some(NetSlice::Ipv4(v4)) => {
-            let h = v4.header();
-            (
-                IpAddr::V4(h.source_addr()),
-                IpAddr::V4(h.destination_addr()),
-                h.ttl(),
-                v4.payload().ip_number.0,
-                v4.payload().payload,
-            )
-        }
-        Some(NetSlice::Ipv6(v6)) => {
-            let h = v6.header();
-            (
-                IpAddr::V6(h.source_addr()),
-                IpAddr::V6(h.destination_addr()),
-                h.hop_limit(),
-                v6.payload().ip_number.0,
-                v6.payload().payload,
-            )
-        }
-        #[allow(unreachable_patterns)]
-        _ => return None,
-    };
+    // Only frames the capture itself cut short are parsed leniently. A frame
+    // that is complete but claims more data than it holds is malformed: hosts
+    // drop it, so accepting it would let an attacker feed us fake traffic.
+    let missing = wire_len.saturating_sub(data.len());
+    let Layers { src_ip, dst_ip, ttl, ip_proto, ip_payload, transport } =
+        if missing == 0 { slice_strict(data_l3, is_eth)? } else { slice_truncated(data_l3, is_eth)? };
 
     let mut pkt = Packet {
         ts,
@@ -87,10 +68,11 @@ pub fn decode(link: LinkType, ts: DateTime<Utc>, data: &[u8], wire_len: usize) -
         ttl,
         wire_len: wire_len.max(data.len()),
         payload: Vec::new(),
+        payload_missing: missing,
         app: AppLayer::None,
     };
 
-    match &sliced.transport {
+    match &transport {
         Some(TransportSlice::Tcp(tcp)) => {
             pkt.transport = Transport::Tcp;
             pkt.src_port = tcp.source_port();
@@ -136,6 +118,55 @@ pub fn decode(link: LinkType, ts: DateTime<Utc>, data: &[u8], wire_len: usize) -
 
     pkt.app = parse_app(&pkt);
     Some(pkt)
+}
+
+/// The parts of a sliced frame that [`decode`] needs.
+struct Layers<'a> {
+    src_ip: IpAddr,
+    dst_ip: IpAddr,
+    ttl: u8,
+    ip_proto: u8,
+    ip_payload: &'a [u8],
+    transport: Option<TransportSlice<'a>>,
+}
+
+/// Builds [`Layers`] from either slice type; their IP slices share method
+/// names but no trait.
+macro_rules! layers {
+    ($net:ident, $sliced:expr) => {{
+        let sliced = $sliced;
+        let (src_ip, dst_ip, ttl, ip_proto, ip_payload) = match &sliced.net {
+            Some($net::Ipv4(v4)) => {
+                let (h, p) = (v4.header(), v4.payload());
+                (IpAddr::V4(h.source_addr()), IpAddr::V4(h.destination_addr()), h.ttl(), p.ip_number.0, p.payload)
+            }
+            Some($net::Ipv6(v6)) => {
+                let (h, p) = (v6.header(), v6.payload());
+                (IpAddr::V6(h.source_addr()), IpAddr::V6(h.destination_addr()), h.hop_limit(), p.ip_number.0, p.payload)
+            }
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        };
+        Some(Layers { src_ip, dst_ip, ttl, ip_proto, ip_payload, transport: sliced.transport })
+    }};
+}
+
+fn slice_strict(data: &[u8], ethernet: bool) -> Option<Layers<'_>> {
+    layers!(
+        NetSlice,
+        if ethernet { SlicedPacket::from_ethernet(data).ok()? } else { SlicedPacket::from_ip(data).ok()? }
+    )
+}
+
+/// For frames cut short by the capture: tolerates missing payload, but not
+/// missing or invalid headers.
+fn slice_truncated(data: &[u8], ethernet: bool) -> Option<Layers<'_>> {
+    let sliced =
+        if ethernet { LaxSlicedPacket::from_ethernet(data).ok()? } else { LaxSlicedPacket::from_ip(data).ok()? };
+    if sliced.stop_err.is_some() {
+        return None;
+    }
+    layers!(LaxNetSlice, sliced)
 }
 
 fn parse_app(pkt: &Packet) -> AppLayer {
@@ -213,6 +244,46 @@ mod tests {
         let mut null = vec![2, 0, 0, 0];
         null.extend_from_slice(&ip);
         assert!(decode(LinkType::Null, Utc::now(), &null, null.len()).is_some());
+    }
+
+    #[test]
+    fn decodes_frames_cut_by_snaplen() {
+        let body = [&b"GET /a HTTP/1.1\r\nHost: x\r\n"[..], &[b'A'; 900]].concat();
+        let frame = eth_tcp(&body, false);
+        // 54 bytes of Ethernet, IPv4 and TCP headers, then the request line.
+        let p = decode(LinkType::Ethernet, Utc::now(), &frame[..96], frame.len()).unwrap();
+        assert_eq!((p.transport, p.dst_port), (Transport::Tcp, 80));
+        assert_eq!(p.payload, &body[..42]);
+        assert_eq!(p.payload_len(), body.len());
+        assert_eq!(p.wire_len, frame.len());
+        assert_eq!(p.http().unwrap().uri, "/a");
+
+        let q = dns::build_query(7, "example.org", 28);
+        let mut udp = Vec::new();
+        PacketBuilder::ipv6([0xfe; 16], [0xfd; 16], 32)
+            .udp(5555, 53)
+            .write(&mut udp, &[&q[..], &[0; 300]].concat())
+            .unwrap();
+        let p = decode(LinkType::RawIp, Utc::now(), &udp[..96], udp.len()).unwrap();
+        assert_eq!(p.dns().unwrap().questions[0].name, "example.org");
+        assert_eq!(p.payload_len(), q.len() + 300);
+    }
+
+    #[test]
+    fn skips_frames_cut_inside_headers() {
+        let frame = eth_tcp(b"payload", false);
+        for keep in [10, 20, 40, 53] {
+            assert!(decode(LinkType::Ethernet, Utc::now(), &frame[..keep], frame.len()).is_none(), "kept {keep}");
+        }
+        assert!(decode(LinkType::Ethernet, Utc::now(), &frame[..54], frame.len()).is_some());
+    }
+
+    #[test]
+    fn rejects_complete_frames_with_false_lengths() {
+        // The same bytes as a cut frame, but nothing was cut: a malformed
+        // packet that no host would accept.
+        let frame = eth_tcp(&[b'A'; 900], false);
+        assert!(decode(LinkType::Ethernet, Utc::now(), &frame[..96], 96).is_none());
     }
 
     #[test]

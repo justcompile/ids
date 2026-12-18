@@ -30,6 +30,7 @@ fn tcp(src: &str, sp: u16, dst: &str, dp: u16, flags: u8, payload: &[u8]) -> Pac
         ttl: 64,
         wire_len: 54 + payload.len(),
         payload: payload.to_vec(),
+        payload_missing: 0,
         app: AppLayer::None,
     };
     if let Some(h) = ids_net::http::parse(payload) {
@@ -152,6 +153,9 @@ fn regex_and_payload_size() {
     assert_eq!(matches(&set, &p), vec!["BIGICMP"]);
     p.payload.truncate(50);
     assert!(matches(&set, &p).is_empty());
+    // Cut by the capture rather than short on the wire.
+    p.payload_missing = 150;
+    assert_eq!(matches(&set, &p), vec!["BIGICMP"]);
     let q = tcp("1.1.1.1", 1, "2.2.2.2", 2, 0, b"PowerShell.exe -NoP -Enc SQBFAFgA");
     assert_eq!(matches(&set, &q), vec!["RX"]);
 }

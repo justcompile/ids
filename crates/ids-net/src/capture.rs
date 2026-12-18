@@ -321,8 +321,6 @@ mod tests {
     #[test]
     fn reads_pcap_truncated_by_snaplen() {
         // As written by `tcpdump -s 60`: full length on the wire, 60 bytes kept.
-        // Checks that reading continues to the end of the file; the decoder itself
-        // still skips packets whose IP payload was cut short.
         let frames = sample_frames();
         let mut file = [0xA1B2_C3D4u32, 0x0004_0002, 0, 0, 60, 1].map(u32::to_le_bytes).concat();
         for (t, data) in &frames {
@@ -332,7 +330,7 @@ mod tests {
             file.extend(kept);
         }
         let (stats, _) = read_bytes(&file);
-        assert_eq!(stats.frames, frames.len() as u64);
+        assert_eq!((stats.frames, stats.decoded, stats.skipped), (frames.len() as u64, frames.len() as u64, 0));
     }
 
     #[test]

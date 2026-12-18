@@ -233,6 +233,7 @@ The engine is single-threaded and uses packet timestamps rather than wall-clock 
 
 ## Limitations
 
+- **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
 - **No TCP stream reassembly.** Content and HTTP matching inspect individual segments, so a pattern split across two segments is missed.
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: flows, DNS, beaconing and anomalies.
 - **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
