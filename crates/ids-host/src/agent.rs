@@ -34,8 +34,10 @@ impl HostAgent {
         if cfg.process.enabled {
             let (tx, stop) = (tx.clone(), stop.clone());
             let interval = Duration::from_secs(cfg.process.interval_secs.max(1));
+            let mut mon = ProcessMonitor::new().map_err(|e| {
+                anyhow::anyhow!("process monitor: {e} (set agent.process.enabled = false to run without it)")
+            })?;
             handles.push(std::thread::Builder::new().name("ids-proc".into()).spawn(move || {
-                let mut mon = ProcessMonitor::new();
                 while !stop.load(Ordering::Relaxed) {
                     for ev in mon.poll() {
                         if tx.send(ev).is_err() {

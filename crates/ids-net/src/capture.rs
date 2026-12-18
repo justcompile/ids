@@ -39,9 +39,10 @@ pub fn read_file(path: &Path, mut f: impl FnMut(Packet) -> bool) -> anyhow::Resu
 
     if magic == [0x0A, 0x0D, 0x0D, 0x0A] {
         let mut ng = PcapNgReader::new(reader).context("reading pcapng header")?;
-        let mut links: Vec<Option<LinkType>> = Vec::new();
         while let Some(block) = ng.next_block() {
-            let block = match block {
+            // `state` holds the current section's interfaces, which is what
+            // packet interface ids refer to; they restart in each section.
+            let (block, state) = match block {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!("pcapng: stopping at damaged block: {e}");
@@ -50,11 +51,9 @@ pub fn read_file(path: &Path, mut f: impl FnMut(Packet) -> bool) -> anyhow::Resu
             };
             let (iface, ts, orig_len, data) = match block {
                 Block::InterfaceDescription(idb) => {
-                    let lt = LinkType::from_pcap(u32::from(idb.linktype));
-                    if lt.is_none() {
+                    if LinkType::from_pcap(u32::from(idb.linktype)).is_none() {
                         tracing::warn!("pcapng: unsupported link type {:?}", idb.linktype);
                     }
-                    links.push(lt);
                     continue;
                 }
                 Block::EnhancedPacket(epb) => (epb.interface_id as usize, epb.timestamp, epb.original_len, epb.data),
@@ -62,7 +61,8 @@ pub fn read_file(path: &Path, mut f: impl FnMut(Packet) -> bool) -> anyhow::Resu
                 _ => continue,
             };
             stats.frames += 1;
-            let Some(Some(link)) = links.get(iface).copied() else {
+            let link = state.interfaces().get(iface).and_then(|i| LinkType::from_pcap(u32::from(i.linktype)));
+            let Some(link) = link else {
                 stats.skipped += 1;
                 continue;
             };
@@ -91,7 +91,7 @@ pub fn read_file(path: &Path, mut f: impl FnMut(Packet) -> bool) -> anyhow::Resu
                 }
             };
             stats.frames += 1;
-            match decode(link, dur_to_ts(pkt.timestamp), &pkt.data, pkt.orig_len as usize) {
+            match decode(link, dur_to_ts(pkt.timestamp()), pkt.data(), pkt.orig_len() as usize) {
                 Some(p) => {
                     stats.decoded += 1;
                     if !f(p) {
@@ -236,6 +236,103 @@ mod tests {
         })
         .unwrap();
         assert_eq!(n, 5);
+    }
+
+    /// A few synthetic Ethernet frames with their timestamps in microseconds.
+    fn sample_frames() -> Vec<(u64, Vec<u8>)> {
+        let (frames, _) = crate::synth::generate(&crate::synth::SynthOptions::small());
+        frames.into_iter().take(20).map(|(t, data)| ((t * 1e6) as u64, data)).collect()
+    }
+
+    /// Encodes a pcapng block by hand, so the tests do not depend on the
+    /// library's writer and reader agreeing with each other.
+    fn ng_block(kind: u32, mut body: Vec<u8>) -> Vec<u8> {
+        body.resize(body.len().next_multiple_of(4), 0);
+        let len = (body.len() as u32 + 12).to_le_bytes();
+        [&kind.to_le_bytes()[..], &len, &body, &len].concat()
+    }
+
+    fn ng_section() -> Vec<u8> {
+        let body = [&0x1A2B_3C4Du32.to_le_bytes()[..], &1u16.to_le_bytes(), &0u16.to_le_bytes(), &[0xFF; 8]].concat();
+        ng_block(0x0A0D_0D0A, body)
+    }
+
+    /// Interface description; `tsresol` is the if_tsresol option (power of ten).
+    fn ng_interface(linktype: u16, tsresol: Option<u8>) -> Vec<u8> {
+        let mut body = [&linktype.to_le_bytes()[..], &[0; 2], &0u32.to_le_bytes()].concat();
+        if let Some(r) = tsresol {
+            body.extend([9, 0, 1, 0, r, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        ng_block(1, body)
+    }
+
+    fn ng_packet(ts: u64, data: &[u8]) -> Vec<u8> {
+        let len = data.len() as u32;
+        let head = [0, (ts >> 32) as u32, ts as u32, len, len];
+        ng_block(6, [&head.map(u32::to_le_bytes).concat()[..], data].concat())
+    }
+
+    fn read_bytes(bytes: &[u8]) -> (CaptureStats, Vec<i64>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.cap");
+        std::fs::write(&path, bytes).unwrap();
+        let mut ts = Vec::new();
+        let stats = read_file(&path, |p| {
+            ts.push(p.ts.timestamp_micros());
+            true
+        })
+        .unwrap();
+        (stats, ts)
+    }
+
+    #[test]
+    fn pcapng_timestamps_honour_interface_resolution() {
+        let frames = sample_frames();
+        let want: Vec<i64> = frames.iter().map(|(t, _)| *t as i64).collect();
+        // No if_tsresol option means microseconds; 9 means nanoseconds.
+        for (tsresol, scale) in [(None, 1), (Some(6), 1), (Some(9), 1000)] {
+            let mut file = [ng_section(), ng_interface(1, tsresol)].concat();
+            for (t, data) in &frames {
+                file.extend(ng_packet(t * scale, data));
+            }
+            let (stats, got) = read_bytes(&file);
+            assert_eq!(stats.decoded, frames.len() as u64, "tsresol {tsresol:?}");
+            assert_eq!(got, want, "tsresol {tsresol:?}");
+        }
+    }
+
+    #[test]
+    fn pcapng_interfaces_restart_in_each_section() {
+        let (t, eth) = sample_frames().remove(0);
+        // First section: raw IP (101). Second: Ethernet. Both use interface 0.
+        let file = [
+            ng_section(),
+            ng_interface(101, None),
+            ng_packet(t, &eth[14..]),
+            ng_section(),
+            ng_interface(1, None),
+            ng_packet(t, &eth),
+        ]
+        .concat();
+        let (stats, _) = read_bytes(&file);
+        assert_eq!((stats.frames, stats.decoded, stats.skipped), (2, 2, 0));
+    }
+
+    #[test]
+    fn reads_pcap_truncated_by_snaplen() {
+        // As written by `tcpdump -s 60`: full length on the wire, 60 bytes kept.
+        // Checks that reading continues to the end of the file; the decoder itself
+        // still skips packets whose IP payload was cut short.
+        let frames = sample_frames();
+        let mut file = [0xA1B2_C3D4u32, 0x0004_0002, 0, 0, 60, 1].map(u32::to_le_bytes).concat();
+        for (t, data) in &frames {
+            let kept = &data[..data.len().min(60)];
+            let head = [(t / 1_000_000) as u32, (t % 1_000_000) as u32, kept.len() as u32, 1400];
+            file.extend(head.map(u32::to_le_bytes).concat());
+            file.extend(kept);
+        }
+        let (stats, _) = read_bytes(&file);
+        assert_eq!(stats.frames, frames.len() as u64);
     }
 
     #[test]

@@ -16,26 +16,21 @@ pub struct ProcessMonitor {
     seeded: bool,
 }
 
-impl Default for ProcessMonitor {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ProcessMonitor {
-    pub fn new() -> Self {
-        ProcessMonitor {
-            sys: System::new(),
-            users: Users::new_with_refreshed_list(),
+    /// Fails if the platform's process or user tables cannot be read.
+    pub fn new() -> Result<Self, sysinfo::Error> {
+        Ok(ProcessMonitor {
+            sys: System::new()?,
+            users: Users::new_with_refreshed_list()?,
             known: HashSet::new(),
             seeded: false,
-        }
+        })
     }
 
     /// Returns events for processes started since the previous poll. The
     /// first poll records the existing processes and returns nothing.
     pub fn poll(&mut self) -> Vec<HostEvent> {
-        let kind = ProcessRefreshKind::new()
+        let kind = ProcessRefreshKind::nothing()
             .with_cmd(UpdateKind::OnlyIfNotSet)
             .with_exe(UpdateKind::OnlyIfNotSet)
             .with_user(UpdateKind::OnlyIfNotSet);
@@ -52,7 +47,7 @@ impl ProcessMonitor {
             }
             let mut user = p.user_id().and_then(|uid| self.users.get_user_by_id(uid)).map(|u| u.name().to_string());
             if user.is_none() && p.user_id().is_some() && !refreshed_users {
-                self.users.refresh_list();
+                self.users.refresh();
                 refreshed_users = true;
                 user = p.user_id().and_then(|uid| self.users.get_user_by_id(uid)).map(|u| u.name().to_string());
             }
@@ -80,7 +75,7 @@ mod tests {
 
     #[test]
     fn sees_new_child_process() {
-        let mut m = ProcessMonitor::new();
+        let mut m = ProcessMonitor::new().expect("process monitor");
         assert!(m.poll().is_empty(), "first poll only seeds");
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         let pid = child.id();
