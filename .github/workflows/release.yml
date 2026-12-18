@@ -20,8 +20,7 @@ jobs:
           # 22.04 rather than latest: an older glibc keeps the binary runnable on more distros.
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
           - { os: macos-latest, target: aarch64-apple-darwin }
-          # Linux arm64 runners are free for public repositories only; enable once public:
-          # - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
