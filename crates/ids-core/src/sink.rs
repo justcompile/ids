@@ -245,7 +245,7 @@ impl Drop for ForwardSink {
 }
 
 fn forward_loop(rx: Receiver<ForwardMsg>, url: String, token: Option<String>, sensor: String, role: String) {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).build().into();
     let mut buffer: VecDeque<Alert> = VecDeque::new();
     let mut stats: Option<serde_json::Value> = None;
     let mut last_send = Instant::now() - HEARTBEAT_INTERVAL;
@@ -263,7 +263,7 @@ fn forward_loop(rx: Receiver<ForwardMsg>, url: String, token: Option<String>, se
         };
         let mut req = agent.post(&url);
         if let Some(t) = token.as_deref().filter(|t| !t.is_empty()) {
-            req = req.set("Authorization", &format!("Bearer {t}"));
+            req = req.header("Authorization", &format!("Bearer {t}"));
         }
         match req.send_json(&batch) {
             Ok(_) => {

@@ -170,19 +170,23 @@ mod tests {
         }
     }
 
+    /// The HTTP status of a request that ureq reported as failed, if it got that far.
+    fn error_status<T>(r: Result<T, ureq::Error>) -> Option<u16> {
+        match r {
+            Err(ureq::Error::StatusCode(code)) => Some(code),
+            _ => None,
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn ingest_and_query() {
         let (base, st, stop) = start(Some("s3cret")).await;
         let url = format!("{base}/api/ingest");
         let res = tokio::task::spawn_blocking(move || {
             let unauth = ureq::post(&url).send_json(batch());
-            let bad = ureq::post(&url).set("Authorization", "Bearer nope").send_json(batch());
-            let ok = ureq::post(&url).set("Authorization", "Bearer s3cret").send_json(batch()).unwrap();
-            (
-                unauth.unwrap_err().into_response().map(|r| r.status()),
-                bad.unwrap_err().into_response().map(|r| r.status()),
-                ok.status(),
-            )
+            let bad = ureq::post(&url).header("Authorization", "Bearer nope").send_json(batch());
+            let ok = ureq::post(&url).header("Authorization", "Bearer s3cret").send_json(batch()).unwrap();
+            (error_status(unauth), error_status(bad), ok.status().as_u16())
         })
         .await
         .unwrap();
@@ -192,11 +196,11 @@ mod tests {
         let b = base.clone();
         let (alerts, stats, html, missing) = tokio::task::spawn_blocking(move || {
             let alerts: serde_json::Value =
-                ureq::get(&format!("{b}/api/alerts?severity=high")).call().unwrap().into_json().unwrap();
-            let stats: serde_json::Value = ureq::get(&format!("{b}/api/stats")).call().unwrap().into_json().unwrap();
-            let html = ureq::get(&b).call().unwrap().into_string().unwrap();
-            let missing =
-                ureq::get(&format!("{b}/api/alerts/nope")).call().unwrap_err().into_response().map(|r| r.status());
+                ureq::get(&format!("{b}/api/alerts?severity=high")).call().unwrap().into_body().read_json().unwrap();
+            let stats: serde_json::Value =
+                ureq::get(&format!("{b}/api/stats")).call().unwrap().into_body().read_json().unwrap();
+            let html = ureq::get(&b).call().unwrap().into_body().read_to_string().unwrap();
+            let missing = error_status(ureq::get(&format!("{b}/api/alerts/nope")).call());
             (alerts, stats, html, missing)
         })
         .await
@@ -226,7 +230,7 @@ mod tests {
         // Connect a dashboard-like event stream client and wait until it is subscribed.
         let client = tokio::task::spawn_blocking(move || {
             let resp = ureq::get(&format!("http://{addr}/api/stream")).call().unwrap();
-            std::io::Read::read_to_end(&mut resp.into_reader(), &mut Vec::new()).ok();
+            std::io::Read::read_to_end(&mut resp.into_body().into_reader(), &mut Vec::new()).ok();
         });
         for _ in 0..100 {
             if st.tx_receivers() > 0 {
@@ -250,7 +254,7 @@ mod tests {
         let reader = tokio::task::spawn_blocking(move || {
             use std::io::BufRead;
             let resp = ureq::get(&format!("{base}/api/stream")).call().unwrap();
-            let mut lines = std::io::BufReader::new(resp.into_reader()).lines();
+            let mut lines = std::io::BufReader::new(resp.into_body().into_reader()).lines();
             loop {
                 let l = lines.next().unwrap().unwrap();
                 if l.starts_with("data:") && l.contains("SSE-1") {

@@ -6,7 +6,7 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.89"
+rust-version = "1.95"
 
 [workspace.dependencies]
 ids-core = { path = "crates/ids-core" }
@@ -32,11 +32,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 etherparse = "0.16"
 pcap-file = "3.0"
 pcap = "2"
-sysinfo = "0.32"
+sysinfo = "0.40"
 walkdir = "2"
 sha2 = "0.11"
 hex = "0.4"
-ureq = { version = "2", features = ["json"] }
+ureq = { version = "3", features = ["json"] }
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
