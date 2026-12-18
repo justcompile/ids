@@ -22,7 +22,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/", get(dashboard))
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/alerts", get(list_alerts))
-        .route("/api/alerts/:id", get(get_alert))
+        .route("/api/alerts/{id}", get(get_alert))
         .route("/api/stats", get(stats))
         .route("/api/stream", get(stream))
         .route("/api/ingest", post(ingest))
@@ -194,19 +194,23 @@ mod tests {
         assert_eq!(st.total_received(), 1);
 
         let b = base.clone();
-        let (alerts, stats, html, missing) = tokio::task::spawn_blocking(move || {
+        let (alerts, one, stats, html, missing) = tokio::task::spawn_blocking(move || {
             let alerts: serde_json::Value =
                 ureq::get(&format!("{b}/api/alerts?severity=high")).call().unwrap().into_body().read_json().unwrap();
+            let id = alerts["alerts"][0]["id"].as_str().unwrap();
+            let one: serde_json::Value =
+                ureq::get(&format!("{b}/api/alerts/{id}")).call().unwrap().into_body().read_json().unwrap();
             let stats: serde_json::Value =
                 ureq::get(&format!("{b}/api/stats")).call().unwrap().into_body().read_json().unwrap();
             let html = ureq::get(&b).call().unwrap().into_body().read_to_string().unwrap();
             let missing = error_status(ureq::get(&format!("{b}/api/alerts/nope")).call());
-            (alerts, stats, html, missing)
+            (alerts, one, stats, html, missing)
         })
         .await
         .unwrap();
         assert_eq!(alerts["matched"], 1);
         assert_eq!(alerts["alerts"][0]["sensor"], "edge-1");
+        assert_eq!(one, alerts["alerts"][0]);
         assert_eq!(stats["sensors"][0]["name"], "edge-1");
         assert_eq!(stats["totals"]["packets"], 10);
         assert!(html.contains("<title>"));
