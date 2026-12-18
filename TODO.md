@@ -7,7 +7,8 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 
 - [ ] **Run live capture as root and tune on real traffic** (S). `sudo make sensor IFACE=en0` was never run during development — only the permission-error path was exercised. Leave it running for a day and adjust thresholds (`portscan.distinct_ports`, `beacon.max_cv`, `anomaly.z_threshold`) against real false positives.
 - [ ] **Run the host agent as root on macOS and Linux** (S). Confirm `log stream` auth parsing on macOS and `/var/log/auth.log` / `/var/log/secure` on Linux, and that FIM can read `/etc/sudoers`.
-- [ ] **Put the project under git and add CI** (S). GitHub Actions running `make check` on macOS and Ubuntu (Ubuntu needs `libpcap-dev`).
+- [x] **Put the project under git and add CI** (S). GitHub Actions: lint, tests on Ubuntu + macOS, MSRV, no-libpcap build, `cargo audit`, tagged releases, Dependabot.
+- [ ] **Linux arm64 release builds** (S). Enable the commented `ubuntu-24.04-arm` entry in `release.yml` once the repository is public (free arm runners), or use a paid runner.
 - [ ] **Fuzz the parsers** (M). `cargo-fuzz` targets for `dns::parse`, `http::parse`, `decode::decode` and the pcapng reader — they consume attacker-controlled bytes.
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
 - [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets).

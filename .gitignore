@@ -4,3 +4,7 @@
 *.pcapng
 fim-baseline.json
 anomaly-baseline.json
+
+# editor swap files
+*.swp
+*.swo

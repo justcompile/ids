@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install libpcap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcap-dev
+      - uses: Swatinem/rust-cache@v2
+      # fmt check + clippy -D warnings, with and without the libpcap feature.
+      # --locked fails the build if Cargo.lock is out of date instead of updating it.
+      - run: make lint CARGO="cargo --locked"
+
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install libpcap
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcap-dev
+      - uses: Swatinem/rust-cache@v2
+      # Unit tests, the end-to-end detection test (every synthetic attack is
+      # caught, benign traffic is quiet) and the CLI tests against the binary.
+      - run: make test CARGO="cargo --locked"
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - name: Install libpcap
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpcap-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo --locked check --workspace --all-targets
+
+  no-pcap:
+    name: Build without libpcap
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # libpcap-dev is deliberately not installed: the offline-only build must not need it.
+      - run: cargo --locked build --workspace --no-default-features
+      - name: Smoke test the offline binary
+        run: |
+          ./target/debug/ids synth demo.pcap
+          ./target/debug/ids --no-alert-log pcap demo.pcap --json > alerts.json
+          n=$(wc -l < alerts.json)
+          echo "alerts: $n"
+          test "$n" -ge 20
