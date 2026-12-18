@@ -9,7 +9,9 @@ use ids_core::sink::IngestBatch;
 use serde::Deserialize;
 use std::convert::Infallible;
 use std::future::Future;
+use std::future::IntoFuture;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::{Stream, StreamExt};
 
@@ -28,7 +30,12 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .with_state(state)
 }
 
-/// Binds and serves until `shutdown` resolves.
+/// How long in-flight requests get to finish once shutdown starts.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Binds and serves until `shutdown` resolves. Open event streams are closed
+/// immediately; other connections get [`SHUTDOWN_GRACE`] to finish before the
+/// server stops regardless.
 pub async fn serve(
     state: Arc<ServerState>,
     listen: &str,
@@ -36,7 +43,19 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await.map_err(|e| anyhow::anyhow!("binding {listen}: {e}"))?;
     tracing::info!("dashboard listening on http://{}", listener.local_addr()?);
-    axum::serve(listener, router(state)).with_graceful_shutdown(shutdown).await?;
+    let st = state.clone();
+    let graceful = async move {
+        shutdown.await;
+        st.begin_shutdown();
+    };
+    let stopping = state.shutting_down();
+    let server = axum::serve(listener, router(state)).with_graceful_shutdown(graceful).into_future();
+    tokio::select! {
+        res = server => res?,
+        _ = async { stopping.await; tokio::time::sleep(SHUTDOWN_GRACE).await } => {
+            tracing::warn!("connections still open after {}s; stopping anyway", SHUTDOWN_GRACE.as_secs());
+        }
+    }
     Ok(())
 }
 
@@ -85,6 +104,9 @@ async fn stream(State(st): State<Arc<ServerState>>) -> Sse<impl Stream<Item = Re
         // The client fell behind; tell it to resync from the REST API.
         Err(_) => Some(Ok(Event::default().event("lagged").data("resync"))),
     });
+    // End the response when the server shuts down; the browser's EventSource
+    // reconnects on its own once the server is back.
+    let s = futures_util::StreamExt::take_until(s, st.shutting_down());
     Sse::new(s).keep_alive(KeepAlive::default())
 }
 
@@ -186,6 +208,40 @@ mod tests {
         assert!(html.contains("<title>"));
         assert_eq!(missing, Some(404));
         stop.send(()).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_is_not_blocked_by_open_streams() {
+        let st = ServerState::new(10, None);
+        // Reserve a free port, then let serve() bind it.
+        let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let (st2, listen) = (st.clone(), addr.to_string());
+        let server = tokio::spawn(async move {
+            serve(st2, &listen, async {
+                stop_rx.await.ok();
+            })
+            .await
+        });
+        // Connect a dashboard-like event stream client and wait until it is subscribed.
+        let client = tokio::task::spawn_blocking(move || {
+            let resp = ureq::get(&format!("http://{addr}/api/stream")).call().unwrap();
+            std::io::Read::read_to_end(&mut resp.into_reader(), &mut Vec::new()).ok();
+        });
+        for _ in 0..100 {
+            if st.tx_receivers() > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(st.tx_receivers() > 0, "client never subscribed");
+
+        let t = std::time::Instant::now();
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), server).await.expect("server stuck").unwrap().unwrap();
+        assert!(t.elapsed() < SHUTDOWN_GRACE, "shutdown took {:?}", t.elapsed());
+        // The client's stream ended rather than hanging.
+        tokio::time::timeout(std::time::Duration::from_secs(3), client).await.expect("client stuck").unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

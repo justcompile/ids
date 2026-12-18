@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SensorInfo {
@@ -74,6 +74,8 @@ pub struct ServerState {
     pub token: Option<String>,
     started: Instant,
     pub started_at: DateTime<Utc>,
+    /// Flips to true when the server begins shutting down; ends live streams.
+    shutdown: watch::Sender<bool>,
 }
 
 /// Sensors not heard from for this long are shown as offline.
@@ -91,7 +93,22 @@ impl ServerState {
             token: token.filter(|t| !t.is_empty()),
             started: Instant::now(),
             started_at: Utc::now(),
+            shutdown: watch::Sender::new(false),
         })
+    }
+
+    /// Ends every open `/api/stream` response so graceful shutdown is not
+    /// held up by dashboards that keep their event stream open.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.send_replace(true);
+    }
+
+    /// Resolves once [`begin_shutdown`](Self::begin_shutdown) has been called.
+    pub fn shutting_down(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let mut rx = self.shutdown.subscribe();
+        async move {
+            let _ = rx.wait_for(|stopping| *stopping).await;
+        }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Alert>> {
