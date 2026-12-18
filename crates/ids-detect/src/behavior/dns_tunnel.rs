@@ -193,6 +193,7 @@ mod tests {
             wire_len: 42 + payload.len(),
             app: AppLayer::Dns(ids_net::dns::parse(&payload).unwrap()),
             payload,
+            payload_missing: 0,
         }
     }
 

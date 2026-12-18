@@ -481,8 +481,8 @@ impl NetRule {
                 return false;
             }
         }
-        if self.min_payload.is_some_and(|m| p.payload.len() < m)
-            || self.max_payload.is_some_and(|m| p.payload.len() > m)
+        if self.min_payload.is_some_and(|m| p.payload_len() < m)
+            || self.max_payload.is_some_and(|m| p.payload_len() > m)
         {
             return false;
         }
@@ -570,7 +570,7 @@ impl NetRule {
             a = a.detail("dns", serde_json::json!({ "query": q.name, "qtype": ids_net::dns::qtype_name(q.qtype) }));
         }
         if !p.payload.is_empty() {
-            a = a.detail("payload_len", p.payload.len()).detail("payload_excerpt", printable_excerpt(&p.payload, 200));
+            a = a.detail("payload_len", p.payload_len()).detail("payload_excerpt", printable_excerpt(&p.payload, 200));
         }
         a
     }

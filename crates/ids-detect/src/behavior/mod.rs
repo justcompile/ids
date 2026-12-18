@@ -55,6 +55,7 @@ pub(crate) mod testutil {
             ttl: 64,
             wire_len: 60,
             payload: vec![],
+            payload_missing: 0,
             app: AppLayer::None,
         }
     }
