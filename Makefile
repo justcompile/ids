@@ -1,0 +1,94 @@
+# Common tasks for the ids workspace. Run `make help` for a list.
+
+CARGO   ?= cargo
+BIN     := target/release/ids
+IFACE   ?= en0
+LISTEN  ?= 127.0.0.1:8080
+DEMO    ?= demo.pcap
+PREFIX  ?= /usr/local
+
+.DEFAULT_GOAL := help
+.PHONY: help build release build-nopcap test test-e2e fmt fmt-check clippy lint check \
+        rules-check demo demo-pcap serve-demo serve sensor agent interfaces install uninstall clean
+
+help: ## Show this help
+	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target> [IFACE=en0] [LISTEN=127.0.0.1:8080]\n\n"} \
+		/^[a-zA-Z0-9_-]+:.*##/ { printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
+# ------------------------------------------------------------------ build
+
+build: ## Debug build
+	$(CARGO) build --workspace
+
+release: ## Optimised build (target/release/ids)
+	$(CARGO) build --release
+
+build-nopcap: ## Build without libpcap (offline analysis only)
+	$(CARGO) build --release --no-default-features
+
+$(BIN): $(shell find crates -name '*.rs' -o -name '*.toml' -o -name '*.html') Cargo.toml
+	$(CARGO) build --release
+	@touch $(BIN)
+
+# ---------------------------------------------------------------- quality
+
+test: ## Run all tests (unit, end-to-end, CLI)
+	$(CARGO) test --workspace
+
+test-e2e: ## Run only the detection end-to-end test
+	$(CARGO) test -p ids-detect --test end_to_end
+
+fmt: ## Format the code
+	$(CARGO) fmt --all
+
+fmt-check: ## Check formatting
+	$(CARGO) fmt --all -- --check
+
+clippy: ## Lint with and without the live-capture feature
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) clippy --workspace --all-targets --no-default-features -- -D warnings
+
+lint: fmt-check clippy ## Formatting check + clippy
+
+rules-check: $(BIN) ## Validate the shipped rules
+	$(BIN) --rules rules rules check
+
+check: lint test rules-check ## Everything CI should run
+
+# ------------------------------------------------------------------- run
+
+$(DEMO): | $(BIN)
+	$(BIN) synth $(DEMO)
+
+demo: demo-pcap ## Generate the demo capture and analyse it offline
+
+demo-pcap: $(BIN) $(DEMO)
+	$(BIN) --no-alert-log pcap $(DEMO)
+
+serve-demo: $(BIN) $(DEMO) ## Dashboard with the demo capture replayed
+	$(BIN) serve --listen $(LISTEN) --replay $(DEMO)
+
+serve: $(BIN) ## Dashboard + live sensor on IFACE + host agent (sudo)
+	sudo $(BIN) serve --listen $(LISTEN) --sensor $(IFACE) --agent
+
+sensor: $(BIN) ## Live network sensor on IFACE (sudo)
+	sudo $(BIN) sensor --interface $(IFACE)
+
+agent: $(BIN) ## Host agent (sudo)
+	sudo $(BIN) agent
+
+interfaces: $(BIN) ## List capture interfaces
+	$(BIN) interfaces
+
+# ---------------------------------------------------------------- install
+
+install: $(BIN) ## Install the binary (PREFIX=/usr/local)
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/ids
+
+uninstall: ## Remove the installed binary
+	rm -f $(DESTDIR)$(PREFIX)/bin/ids
+
+clean: ## Remove build output and generated demo files
+	$(CARGO) clean
+	rm -f $(DEMO) alerts.jsonl fim-baseline.json anomaly-baseline.json

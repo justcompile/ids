@@ -1,0 +1,242 @@
+# Network signature rules.
+#
+# Each rule has an `id`, `title`, `severity` (info|low|medium|high|critical),
+# optional `description`/`tags`/`enabled`, a `network:` match section and an
+# optional `threshold:`. All conditions in the match section must hold.
+#
+# network:
+#   proto:     tcp | udp | icmp | ip            (default: any)
+#   src_ip / dst_ip:   any | 10.0.0.0/8 | !1.2.3.4 | $HOME_NET | [list]
+#   src_port / dst_port / port (either side): 80 | "80,443" | "1024:" | "!22" | [list]
+#   flags:     TCP flags FSRPAUEC, "0" = none; "S+" at least, "SA*" any of
+#   content:   string or list, all must appear; |0d 0a| = hex bytes
+#   nocase:    true → content matching ignores case
+#   regex:     regex over the raw payload
+#   min_payload / max_payload: payload size bounds (bytes)
+#   http:      { method, uri, host, user_agent, header }   (regexes, method exact)
+#   dns:       { query: regex, qtype: TXT | [ANY, AXFR] }
+#
+# threshold: { count: N, seconds: S, track: by_src|by_dst|by_rule, type: threshold|limit }
+#   threshold → one alert per window once N matches are seen
+#   limit     → at most N alerts per window
+#
+# Variables ($HOME_NET, $EXTERNAL_NET, ...) come from [detect.vars] in ids.toml.
+
+rules:
+  # ------------------------------------------------------------ reconnaissance
+  - id: NET-1001
+    title: TCP NULL scan
+    severity: medium
+    tags: [recon, scan]
+    description: TCP segment with no flags set; legitimate stacks never send these.
+    network: { proto: tcp, flags: "0" }
+    threshold: { count: 1, seconds: 60, track: by_src, type: limit }
+
+  - id: NET-1002
+    title: TCP FIN scan
+    severity: medium
+    tags: [recon, scan]
+    network: { proto: tcp, flags: "F" }
+    threshold: { count: 1, seconds: 60, track: by_src, type: limit }
+
+  - id: NET-1003
+    title: TCP XMAS scan
+    severity: medium
+    tags: [recon, scan]
+    network: { proto: tcp, flags: "FPU" }
+    threshold: { count: 1, seconds: 60, track: by_src, type: limit }
+
+  - id: NET-1004
+    title: Scanner or attack tool user agent
+    severity: medium
+    tags: [recon, web]
+    network:
+      proto: tcp
+      http: { user_agent: '(?i)(sqlmap|nikto|nmap|masscan|zgrab|gobuster|dirbuster|wpscan|nuclei|hydra|acunetix|netsparker|w3af|feroxbuster|ffuf)' }
+    threshold: { count: 1, seconds: 300, track: by_src, type: limit }
+
+  # ------------------------------------------------------------ web attacks
+  - id: NET-1010
+    title: SQL injection attempt
+    severity: high
+    tags: [web, sqli, initial-access]
+    network:
+      proto: tcp
+      http:
+        uri: '(?i)(union(\s|%20|\+|/\*.*?\*/)+(all(\s|%20|\+)+)?select|(''|%27)(\s|%20|\+)*(or|and)(\s|%20|\+)+[''%0-9a-z]+(\s|%20|\+)*(=|%3d)|(sleep|benchmark|pg_sleep)(\s|%20)*(\(|%28)\d|information_schema|waitfor(\s|%20|\+)+delay|xp_cmdshell)'
+
+  - id: NET-1011
+    title: Path traversal attempt
+    severity: high
+    tags: [web, traversal]
+    network:
+      proto: tcp
+      http: { uri: '(?i)(\.\./|\.\.%2f|%2e%2e(/|%2f)|%252e%252e|\.\.\\|%c0%ae%c0%ae)' }
+
+  - id: NET-1012
+    title: Command injection attempt
+    severity: high
+    tags: [web, rce]
+    network:
+      proto: tcp
+      regex: '(?i)(;|%3b|\||%7c|`|%60|\$\(|%24%28)(\s|%20|\+)*(cat|wget|curl|bash|sh|nc|ncat|id|whoami|uname|python[23]?|perl|powershell)(\s|%20|\+|$)'
+      dst_ip: $HOME_NET
+      min_payload: 16
+    threshold: { count: 1, seconds: 60, track: by_src, type: limit }
+
+  - id: NET-1013
+    title: Cross-site scripting attempt
+    severity: medium
+    tags: [web, xss]
+    network:
+      proto: tcp
+      http: { uri: '(?i)(<|%3c)(\s|%20)*(script|img|svg|iframe)[^>]*?(>|%3e|on\w+(=|%3d))|javascript(:|%3a)' }
+
+  - id: NET-1014
+    title: Log4Shell JNDI lookup (CVE-2021-44228)
+    severity: critical
+    tags: [web, rce, cve-2021-44228]
+    description: A ${jndi:...} lookup string, including common obfuscations, in any TCP payload.
+    network:
+      proto: tcp
+      regex: '(?i)\$\{(\s*\$\{[^}]*\}\s*)*\s*j(\$\{[^}]*\})*n(\$\{[^}]*\})*d(\$\{[^}]*\})*i(\$\{[^}]*\})*:|\$\{(\s*\$\{[^}]*\}\s*)+:'
+
+  - id: NET-1015
+    title: Shellshock attempt (CVE-2014-6271)
+    severity: high
+    tags: [web, rce, cve-2014-6271]
+    network:
+      proto: tcp
+      http: { header: '\(\)\s*\{\s*[^}]*;\s*\}\s*;' }
+
+  - id: NET-1016
+    title: Access to sensitive file
+    severity: medium
+    tags: [web, discovery]
+    network:
+      proto: tcp
+      http: { uri: '(?i)(/etc/(passwd|shadow)|/\.env(\b|$)|/\.git/(config|HEAD)|wp-config\.php|/\.aws/credentials|/\.ssh/id_|/server-status|/phpinfo\.php|/actuator/(env|heapdump))' }
+
+  - id: NET-1017
+    title: Web shell command parameter
+    severity: high
+    tags: [web, webshell, persistence]
+    network:
+      proto: tcp
+      http: { uri: '(?i)\.(php|jsp|aspx?)\?(cmd|exec|command|shell)=' }
+
+  # ------------------------------------------------------- credentials in clear
+  - id: NET-1020
+    title: Cleartext FTP credentials
+    severity: low
+    tags: [credential-access, cleartext]
+    network: { proto: tcp, dst_port: 21, content: "PASS ", min_payload: 6 }
+    threshold: { count: 1, seconds: 600, track: by_src, type: limit }
+
+  - id: NET-1021
+    title: HTTP Basic authentication over plaintext HTTP
+    severity: low
+    tags: [credential-access, cleartext]
+    network:
+      proto: tcp
+      dst_port: "!443"
+      http: { header: '(?i)^authorization: basic ' }
+    threshold: { count: 1, seconds: 600, track: by_src, type: limit }
+
+  - id: NET-1022
+    title: Inbound Telnet connection
+    severity: medium
+    tags: [cleartext, lateral-movement]
+    network: { proto: tcp, dst_port: 23, flags: "S", dst_ip: $HOME_NET }
+    threshold: { count: 1, seconds: 600, track: by_src, type: limit }
+
+  # -------------------------------------------------------------- exposure
+  - id: NET-1030
+    title: SMB from outside the network
+    severity: high
+    tags: [exposure, lateral-movement]
+    network: { proto: tcp, dst_port: "139,445", flags: "S", src_ip: $EXTERNAL_NET, dst_ip: $HOME_NET }
+    threshold: { count: 1, seconds: 600, track: by_src, type: limit }
+
+  - id: NET-1031
+    title: RDP from outside the network
+    severity: medium
+    tags: [exposure]
+    network: { proto: tcp, dst_port: 3389, flags: "S", src_ip: $EXTERNAL_NET, dst_ip: $HOME_NET }
+    threshold: { count: 1, seconds: 600, track: by_src, type: limit }
+
+  - id: NET-1032
+    title: Database port reached from outside the network
+    severity: medium
+    tags: [exposure]
+    network: { proto: tcp, dst_port: "1433,1521,3306,5432,6379,9200,27017", flags: "S", src_ip: $EXTERNAL_NET, dst_ip: $HOME_NET }
+    threshold: { count: 1, seconds: 600, track: by_src, type: limit }
+
+  # ----------------------------------------------------------------- DNS
+  - id: NET-1040
+    title: DNS zone transfer request
+    severity: medium
+    tags: [recon, dns]
+    network: { dns: { qtype: AXFR } }
+
+  - id: NET-1041
+    title: Dynamic DNS domain lookup
+    severity: low
+    tags: [dns, c2]
+    network:
+      dns: { query: '\.(duckdns\.org|no-ip\.(com|org|biz|info)|ddns\.net|hopto\.org|zapto\.org|dynu\.(com|net)|freedns\.afraid\.org|ngrok(-free)?\.(io|app)|trycloudflare\.com)$' }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  - id: NET-1042
+    title: Cryptocurrency mining pool lookup
+    severity: medium
+    tags: [dns, cryptomining, impact]
+    network:
+      dns: { query: '(^|\.)(pool\.|xmr\.|monero|nanopool\.org|minexmr\.com|2miners\.com|f2pool\.com|supportxmr\.com|hashvault\.pro|moneroocean\.stream)' }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  - id: NET-1043
+    title: Tor onion lookup through regular DNS
+    severity: medium
+    tags: [dns, tor]
+    network: { dns: { query: '\.onion$' } }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  # ------------------------------------------------------- post-exploitation
+  - id: NET-1050
+    title: Reverse shell command in traffic
+    severity: critical
+    tags: [execution, c2, reverse-shell]
+    network:
+      proto: tcp
+      regex: '(?i)(bash\s+-i\s+>&\s*/dev/tcp/|/bin/(ba)?sh\s+-i|nc(at)?\s+(-\w+\s+)*-e\s+/bin/(ba)?sh|python[23]?\s+-c\s+.{0,40}socket.{0,80}(subprocess|pty\.spawn)|socat\s+.*exec:)'
+
+  - id: NET-1051
+    title: Encoded PowerShell command
+    severity: high
+    tags: [execution, powershell]
+    network:
+      proto: tcp
+      regex: '(?i)powershell(\.exe)?\s+(-\w+\s+)*-e(nc(odedcommand)?)?\s+[A-Za-z0-9+/=]{20,}'
+
+  - id: NET-1052
+    title: Cryptocurrency mining protocol (Stratum)
+    severity: high
+    tags: [cryptomining, impact]
+    network: { proto: tcp, regex: '"method"\s*:\s*"(mining\.(subscribe|authorize|submit)|login)".{0,200}(xmrig|agent|pass|params)' }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  - id: NET-1053
+    title: Executable download over HTTP
+    severity: low
+    tags: [delivery]
+    network:
+      proto: tcp
+      http: { uri: '(?i)\.(exe|dll|scr|ps1|hta|msi|bat|vbs|jar|elf|sh)(\?|$)' }
+
+  - id: NET-1060
+    title: Oversized ICMP payload (possible tunnel)
+    severity: medium
+    tags: [exfiltration, tunnel]
+    network: { proto: icmp, min_payload: 1000 }
+    threshold: { count: 5, seconds: 60, track: by_src, type: threshold }

@@ -1,0 +1,516 @@
+//! Configuration model. Every field has a default, so an empty file (or no
+//! file at all) is a valid configuration. See `config/ids.example.toml`.
+
+use crate::alert::Severity;
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub general: GeneralConfig,
+    pub server: ServerConfig,
+    pub forward: ForwardConfig,
+    pub sensor: SensorConfig,
+    pub detect: DetectConfig,
+    pub agent: AgentConfig,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> anyhow::Result<Config> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading config {}", path.display()))?;
+        let cfg: Config = toml::from_str(&text).with_context(|| format!("parsing config {}", path.display()))?;
+        Ok(cfg)
+    }
+
+    /// The effective sensor name (configured, or the host name).
+    pub fn sensor_name(&self) -> String {
+        match self.general.sensor_name.as_deref() {
+            Some(n) if !n.is_empty() => n.to_string(),
+            _ => crate::util::hostname(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeneralConfig {
+    /// Name reported with every alert. Defaults to the host name.
+    pub sensor_name: Option<String>,
+    /// Rule files or directories (all `*.yaml` / `*.yml` inside are loaded).
+    pub rules: Vec<PathBuf>,
+    /// JSON-lines alert log. Empty disables it.
+    pub alert_log: Option<PathBuf>,
+    /// Alerts below this severity are dropped.
+    pub min_severity: Severity,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        GeneralConfig {
+            sensor_name: None,
+            rules: vec![PathBuf::from("rules")],
+            alert_log: Some(PathBuf::from("alerts.jsonl")),
+            min_severity: Severity::Info,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub listen: String,
+    /// Shared secret required on `POST /api/ingest` (Bearer token). Empty = no auth.
+    pub token: Option<String>,
+    /// Number of alerts kept in memory for the dashboard.
+    pub max_alerts: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        ServerConfig { listen: "127.0.0.1:8080".into(), token: None, max_alerts: 10_000 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ForwardConfig {
+    /// Base URL of an `ids serve` instance, e.g. `http://10.0.0.5:8080`.
+    pub url: Option<String>,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SensorConfig {
+    pub interface: Option<String>,
+    /// Optional BPF capture filter, e.g. `not port 22`.
+    pub bpf: Option<String>,
+    pub promiscuous: bool,
+    pub snaplen: i32,
+}
+
+impl Default for SensorConfig {
+    fn default() -> Self {
+        SensorConfig { interface: None, bpf: None, promiscuous: true, snaplen: 65535 }
+    }
+}
+
+// ---------------------------------------------------------------- detection
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectConfig {
+    /// Rule variables, referenced as `$NAME` in rule IP fields.
+    pub vars: BTreeMap<String, String>,
+    pub portscan: PortScanConfig,
+    pub synflood: SynFloodConfig,
+    pub bruteforce: BruteForceConfig,
+    pub dns_tunnel: DnsTunnelConfig,
+    pub beacon: BeaconConfig,
+    pub host_auth: HostAuthConfig,
+    pub file_integrity: FileIntegrityDetectConfig,
+    pub anomaly: AnomalyConfig,
+    /// Seconds of inactivity after which a flow is expired.
+    pub flow_timeout_secs: u64,
+    /// Upper bound on tracked flows (oldest are evicted beyond this).
+    pub max_flows: usize,
+}
+
+impl Default for DetectConfig {
+    fn default() -> Self {
+        let mut vars = BTreeMap::new();
+        vars.insert("HOME_NET".into(), "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10".into());
+        vars.insert("EXTERNAL_NET".into(), "!$HOME_NET".into());
+        DetectConfig {
+            vars,
+            portscan: Default::default(),
+            synflood: Default::default(),
+            bruteforce: Default::default(),
+            dns_tunnel: Default::default(),
+            beacon: Default::default(),
+            host_auth: Default::default(),
+            file_integrity: Default::default(),
+            anomaly: Default::default(),
+            flow_timeout_secs: 120,
+            max_flows: 200_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PortScanConfig {
+    pub enabled: bool,
+    pub window_secs: u64,
+    /// Distinct ports probed on one host within the window (vertical scan).
+    pub distinct_ports: usize,
+    /// Distinct hosts probed on one port within the window (horizontal sweep).
+    pub distinct_hosts: usize,
+    pub cooldown_secs: u64,
+}
+
+impl Default for PortScanConfig {
+    fn default() -> Self {
+        PortScanConfig { enabled: true, window_secs: 60, distinct_ports: 25, distinct_hosts: 25, cooldown_secs: 300 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SynFloodConfig {
+    pub enabled: bool,
+    pub window_secs: u64,
+    /// Average SYNs per second to a single destination that trigger an alert.
+    pub syn_per_sec: f64,
+    pub cooldown_secs: u64,
+}
+
+impl Default for SynFloodConfig {
+    fn default() -> Self {
+        SynFloodConfig { enabled: true, window_secs: 5, syn_per_sec: 200.0, cooldown_secs: 120 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BruteForceConfig {
+    pub enabled: bool,
+    /// Ports of authenticated services to watch.
+    pub ports: Vec<u16>,
+    /// New connection attempts from one source to one service within the window.
+    pub attempts: usize,
+    pub window_secs: u64,
+    pub cooldown_secs: u64,
+}
+
+impl Default for BruteForceConfig {
+    fn default() -> Self {
+        BruteForceConfig {
+            enabled: true,
+            ports: vec![21, 22, 23, 25, 110, 143, 389, 445, 1433, 3306, 3389, 5432, 5900, 6379],
+            attempts: 15,
+            window_secs: 60,
+            cooldown_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsTunnelConfig {
+    pub enabled: bool,
+    pub max_label_len: usize,
+    pub max_qname_len: usize,
+    /// Shannon entropy (bits/char) of the subdomain part considered suspicious.
+    pub entropy_threshold: f64,
+    /// Subdomain length below which entropy is not evaluated.
+    pub entropy_min_len: usize,
+    /// Distinct subdomains of one domain queried by one host within the window.
+    pub unique_subdomains: usize,
+    pub window_secs: u64,
+    pub cooldown_secs: u64,
+    /// Domain suffixes never considered (reverse lookups, mDNS, known CDNs...).
+    pub ignore_suffixes: Vec<String>,
+}
+
+impl Default for DnsTunnelConfig {
+    fn default() -> Self {
+        DnsTunnelConfig {
+            enabled: true,
+            max_label_len: 52,
+            max_qname_len: 150,
+            entropy_threshold: 4.0,
+            entropy_min_len: 24,
+            unique_subdomains: 60,
+            window_secs: 120,
+            cooldown_secs: 600,
+            ignore_suffixes: vec!["in-addr.arpa".into(), "ip6.arpa".into(), "local".into()],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BeaconConfig {
+    pub enabled: bool,
+    /// Minimum number of connections before periodicity is evaluated.
+    pub min_connections: usize,
+    /// Maximum coefficient of variation (stddev/mean) of the intervals.
+    pub max_cv: f64,
+    pub min_interval_secs: f64,
+    pub max_interval_secs: f64,
+    pub cooldown_secs: u64,
+    /// Destination ports whose periodic traffic is expected (DNS, NTP, mDNS, SSDP...).
+    pub ignore_ports: Vec<u16>,
+}
+
+impl Default for BeaconConfig {
+    fn default() -> Self {
+        BeaconConfig {
+            enabled: true,
+            min_connections: 8,
+            max_cv: 0.15,
+            min_interval_secs: 5.0,
+            max_interval_secs: 6.0 * 3600.0,
+            cooldown_secs: 3600,
+            ignore_ports: vec![53, 67, 68, 123, 137, 138, 1900, 5353],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostAuthConfig {
+    pub enabled: bool,
+    pub failures: usize,
+    pub window_secs: u64,
+    pub cooldown_secs: u64,
+}
+
+impl Default for HostAuthConfig {
+    fn default() -> Self {
+        HostAuthConfig { enabled: true, failures: 5, window_secs: 300, cooldown_secs: 600 }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileIntegrityDetectConfig {
+    pub enabled: bool,
+}
+
+impl Default for FileIntegrityDetectConfig {
+    fn default() -> Self {
+        FileIntegrityDetectConfig { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnomalyConfig {
+    pub enabled: bool,
+    /// Width of a measurement bucket.
+    pub bucket_secs: u64,
+    /// Buckets observed before a host's baseline is trusted.
+    pub warmup_buckets: u64,
+    /// EWMA smoothing factor (0..1). Smaller = longer memory.
+    pub alpha: f64,
+    pub z_threshold: f64,
+    /// Only hosts matching this (rule-style IP list) are profiled.
+    pub monitored: String,
+    /// Load/save the learned baseline here (JSON). Empty = in-memory only.
+    pub baseline_path: Option<PathBuf>,
+    /// Learn only, never alert.
+    pub learn_only: bool,
+    pub cooldown_secs: u64,
+}
+
+impl Default for AnomalyConfig {
+    fn default() -> Self {
+        AnomalyConfig {
+            enabled: true,
+            bucket_secs: 60,
+            warmup_buckets: 15,
+            alpha: 0.05,
+            z_threshold: 5.0,
+            monitored: "$HOME_NET".into(),
+            baseline_path: None,
+            learn_only: false,
+            cooldown_secs: 900,
+        }
+    }
+}
+
+// --------------------------------------------------------------------- agent
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    pub fim: FimConfig,
+    pub logs: LogsConfig,
+    pub process: ProcessConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FimConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+    /// Files/directories whose integrity is checked (category "integrity").
+    pub paths: Vec<PathBuf>,
+    /// Autostart locations (category "persistence", higher severity).
+    pub persistence_paths: Vec<PathBuf>,
+    /// Path substrings to ignore.
+    pub exclude: Vec<String>,
+    /// Files larger than this are tracked by metadata only.
+    pub max_file_size: u64,
+    /// Maximum directory depth when walking.
+    pub max_depth: usize,
+    pub baseline: PathBuf,
+}
+
+impl Default for FimConfig {
+    fn default() -> Self {
+        let (paths, persistence_paths): (Vec<&str>, Vec<&str>) = if cfg!(target_os = "macos") {
+            (
+                vec![
+                    "/etc/hosts",
+                    "/etc/sudoers",
+                    "/etc/sudoers.d",
+                    "/etc/ssh",
+                    "/etc/pam.d",
+                    "~/.ssh",
+                    "~/.zshrc",
+                    "~/.bash_profile",
+                ],
+                vec![
+                    "/Library/LaunchAgents",
+                    "/Library/LaunchDaemons",
+                    "~/Library/LaunchAgents",
+                    "/etc/periodic",
+                    "/usr/lib/cron/tabs",
+                ],
+            )
+        } else {
+            (
+                vec![
+                    "/etc/passwd",
+                    "/etc/shadow",
+                    "/etc/group",
+                    "/etc/sudoers",
+                    "/etc/sudoers.d",
+                    "/etc/hosts",
+                    "/etc/ssh",
+                    "/etc/pam.d",
+                    "/etc/ld.so.preload",
+                    "/root/.ssh",
+                    "~/.ssh",
+                    "~/.bashrc",
+                ],
+                vec![
+                    "/etc/crontab",
+                    "/etc/cron.d",
+                    "/etc/cron.daily",
+                    "/etc/cron.hourly",
+                    "/var/spool/cron",
+                    "/etc/systemd/system",
+                    "/lib/systemd/system",
+                    "~/.config/systemd/user",
+                    "/etc/rc.local",
+                    "/etc/profile.d",
+                    "/etc/init.d",
+                ],
+            )
+        };
+        FimConfig {
+            enabled: true,
+            interval_secs: 60,
+            paths: paths.into_iter().map(PathBuf::from).collect(),
+            persistence_paths: persistence_paths.into_iter().map(PathBuf::from).collect(),
+            exclude: vec![".DS_Store".into()],
+            max_file_size: 32 * 1024 * 1024,
+            max_depth: 6,
+            baseline: PathBuf::from("fim-baseline.json"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogsConfig {
+    pub enabled: bool,
+    /// Log files to follow (rotation-aware).
+    pub files: Vec<PathBuf>,
+    /// Commands whose stdout is followed line by line (e.g. macOS `log stream`).
+    pub commands: Vec<String>,
+    /// Read files from the beginning instead of the end on first open.
+    pub from_start: bool,
+}
+
+impl Default for LogsConfig {
+    fn default() -> Self {
+        if cfg!(target_os = "macos") {
+            LogsConfig {
+                enabled: true,
+                files: vec![],
+                commands: vec![
+                    "log stream --style syslog --predicate 'process == \"sshd\" OR process == \"sudo\" OR process == \"su\" OR process == \"screensharingd\"'".into(),
+                ],
+                from_start: false,
+            }
+        } else {
+            LogsConfig {
+                enabled: true,
+                files: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
+                commands: vec![],
+                from_start: false,
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessConfig {
+    pub enabled: bool,
+    pub interval_secs: u64,
+}
+
+impl Default for ProcessConfig {
+    fn default() -> Self {
+        ProcessConfig { enabled: true, interval_secs: 2 }
+    }
+}
+
+/// Expands a leading `~/` to the user's home directory.
+pub fn expand_home(p: &Path) -> PathBuf {
+    if let Ok(rest) = p.strip_prefix("~") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_config_is_valid() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(cfg.server.listen, "127.0.0.1:8080");
+        assert!(cfg.detect.vars.contains_key("HOME_NET"));
+    }
+
+    #[test]
+    fn partial_override() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [detect.portscan]
+            distinct_ports = 5
+            [general]
+            min_severity = "high"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.detect.portscan.distinct_ports, 5);
+        assert_eq!(cfg.detect.portscan.window_secs, 60);
+        assert_eq!(cfg.general.min_severity, Severity::High);
+    }
+
+    #[test]
+    fn unknown_keys_rejected() {
+        assert!(toml::from_str::<Config>("[detect.portscan]\nbogus = 1").is_err());
+    }
+
+    #[test]
+    fn home_expansion() {
+        std::env::set_var("HOME", "/home/test");
+        assert_eq!(expand_home(Path::new("~/.ssh")), PathBuf::from("/home/test/.ssh"));
+        assert_eq!(expand_home(Path::new("/etc")), PathBuf::from("/etc"));
+    }
+}

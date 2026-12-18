@@ -1,0 +1,22 @@
+[package]
+name = "ids-detect"
+description = "Detection engine: signature rules, behavioural heuristics and anomaly detection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ids-core.workspace = true
+ids-net.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+chrono.workspace = true
+regex.workspace = true
+memchr.workspace = true
+ipnet.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

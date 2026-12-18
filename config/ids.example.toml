@@ -1,0 +1,139 @@
+# Example configuration for `ids`. Every key is optional: anything left out
+# takes the default shown here. Copy to ./ids.toml (picked up automatically)
+# or pass with --config. `ids config` prints the effective configuration.
+
+[general]
+# Name attached to every alert; defaults to the host name.
+# sensor_name = "edge-fw-01"
+# Rule files or directories (all *.yaml / *.yml inside, recursively).
+rules = ["rules"]
+# JSON-lines alert log (one EVE-style object per line). Comment out to disable.
+alert_log = "alerts.jsonl"
+# Alerts below this severity are dropped: info | low | medium | high | critical
+min_severity = "info"
+
+[server]
+# Dashboard + API. Keep it on localhost, or put it behind a reverse proxy with
+# authentication: the dashboard itself is read-only but unauthenticated.
+listen = "127.0.0.1:8080"
+# Bearer token required by POST /api/ingest (remote sensors/agents).
+# token = "change-me"
+# Alerts kept in memory for the dashboard.
+max_alerts = 10000
+
+[forward]
+# Ship alerts and heartbeats to a central `ids serve`.
+# url = "http://10.0.0.5:8080"
+# token = "change-me"
+
+[sensor]
+# interface = "en0"
+# bpf = "not port 22"
+promiscuous = true
+snaplen = 65535
+
+# ------------------------------------------------------------------ detection
+
+[detect]
+flow_timeout_secs = 120
+max_flows = 200000
+
+# Variables usable as $NAME in rule IP fields.
+[detect.vars]
+HOME_NET = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10"
+EXTERNAL_NET = "!$HOME_NET"
+
+# Port scans / host sweeps: many distinct ports (or hosts) probed within the
+# window, most of them unanswered.
+[detect.portscan]
+enabled = true
+window_secs = 60
+distinct_ports = 25
+distinct_hosts = 25
+cooldown_secs = 300
+
+# Sustained SYN rate to one destination service.
+[detect.synflood]
+enabled = true
+window_secs = 5
+syn_per_sec = 200.0
+cooldown_secs = 120
+
+# Many new connections from one source to an authenticated service.
+[detect.bruteforce]
+enabled = true
+ports = [21, 22, 23, 25, 110, 143, 389, 445, 1433, 3306, 3389, 5432, 5900, 6379]
+attempts = 15
+window_secs = 60
+cooldown_secs = 300
+
+# Long / high-entropy DNS names and bursts of unique subdomains.
+[detect.dns_tunnel]
+enabled = true
+max_label_len = 52
+max_qname_len = 150
+entropy_threshold = 4.0
+entropy_min_len = 24
+unique_subdomains = 60
+window_secs = 120
+cooldown_secs = 600
+ignore_suffixes = ["in-addr.arpa", "ip6.arpa", "local"]
+
+# Connections at highly regular intervals (C2 beacons).
+[detect.beacon]
+enabled = true
+min_connections = 8
+max_cv = 0.15            # max stddev/mean of the gaps between connections
+min_interval_secs = 5.0
+max_interval_secs = 21600.0
+cooldown_secs = 3600
+ignore_ports = [53, 67, 68, 123, 137, 138, 1900, 5353]
+
+# Authentication failures parsed from host logs.
+[detect.host_auth]
+enabled = true
+failures = 5
+window_secs = 300
+cooldown_secs = 600
+
+# Alerts for every file integrity change reported by the agent.
+[detect.file_integrity]
+enabled = true
+
+# Per-host EWMA baselines of outbound bytes, packets, connections and fan-out.
+[detect.anomaly]
+enabled = true
+bucket_secs = 60
+warmup_buckets = 15
+alpha = 0.05
+z_threshold = 5.0
+monitored = "$HOME_NET"
+# Persist the learned baseline (train with: ids pcap traffic.pcap --learn --baseline baseline.json)
+# baseline_path = "anomaly-baseline.json"
+learn_only = false
+cooldown_secs = 900
+
+# ---------------------------------------------------------------------- agent
+# Path defaults depend on the OS (macOS vs Linux); these are the Linux ones.
+
+[agent.fim]
+enabled = true
+interval_secs = 60
+paths = ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/sudoers", "/etc/sudoers.d", "/etc/hosts", "/etc/ssh", "/etc/pam.d", "/etc/ld.so.preload", "/root/.ssh", "~/.ssh", "~/.bashrc"]
+persistence_paths = ["/etc/crontab", "/etc/cron.d", "/etc/cron.daily", "/etc/cron.hourly", "/var/spool/cron", "/etc/systemd/system", "/lib/systemd/system", "~/.config/systemd/user", "/etc/rc.local", "/etc/profile.d", "/etc/init.d"]
+exclude = [".DS_Store"]
+max_file_size = 33554432
+max_depth = 6
+baseline = "fim-baseline.json"
+
+[agent.logs]
+enabled = true
+files = ["/var/log/auth.log", "/var/log/secure"]
+# Commands whose output is followed, e.g. on macOS:
+# commands = ["log stream --style syslog --predicate 'process == \"sshd\" OR process == \"sudo\"'"]
+commands = []
+from_start = false
+
+[agent.process]
+enabled = true
+interval_secs = 2

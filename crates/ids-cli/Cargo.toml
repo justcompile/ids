@@ -1,0 +1,36 @@
+[package]
+name = "ids-cli"
+description = "The `ids` command: offline pcap analysis, live sensor, host agent and dashboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ids"
+path = "src/main.rs"
+
+[features]
+default = ["live"]
+# Live packet capture via libpcap.
+live = ["ids-net/live"]
+
+[dependencies]
+ids-core.workspace = true
+ids-net.workspace = true
+ids-detect.workspace = true
+ids-host.workspace = true
+ids-server.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

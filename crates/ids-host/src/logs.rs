@@ -1,0 +1,373 @@
+//! Log sources and authentication line parsing.
+
+use chrono::Utc;
+use crossbeam_channel::Sender;
+use ids_core::{AuthOutcome, HostEvent};
+use regex::Regex;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthInfo {
+    pub service: String,
+    pub outcome: AuthOutcome,
+    pub user: Option<String>,
+    pub src_ip: Option<IpAddr>,
+}
+
+struct Pattern {
+    re: Regex,
+    service: &'static str,
+    outcome: AuthOutcome,
+}
+
+fn patterns() -> &'static [Pattern] {
+    static P: OnceLock<Vec<Pattern>> = OnceLock::new();
+    P.get_or_init(|| {
+        let p = |re: &str, service, outcome| Pattern { re: Regex::new(re).expect("auth regex"), service, outcome };
+        vec![
+            // OpenSSH. "Invalid user" is logged before "Failed password for
+            // invalid user", so only the former is counted.
+            p(r"sshd(?:\[\d+\])?: Invalid user (?P<user>\S*) from (?P<ip>\S+)", "sshd", AuthOutcome::Failure),
+            p(
+                r"sshd(?:\[\d+\])?: Failed (?:password|publickey|keyboard-interactive/pam|none) for (?P<user>(?:[^i]|i[^n]|in[^v])\S*) from (?P<ip>\S+)",
+                "sshd",
+                AuthOutcome::Failure,
+            ),
+            p(r"sshd(?:\[\d+\])?: Accepted \S+ for (?P<user>\S+) from (?P<ip>\S+)", "sshd", AuthOutcome::Success),
+            p(r"sshd(?:\[\d+\])?: Disconnecting authenticating user (?P<user>\S+) (?P<ip>\S+) port \d+: Too many authentication failures", "sshd", AuthOutcome::Failure),
+            // sudo / su
+            p(r"sudo(?:\[\d+\])?:\s+(?P<user>\S+) : (?:\d+ )?incorrect password attempts?", "sudo", AuthOutcome::Failure),
+            p(r"su(?:\[\d+\])?: (?:FAILED su for \S+ by (?P<user>\S+)|FAILED SU \(to \S+\) (?P<user2>\S+))", "su", AuthOutcome::Failure),
+            // macOS Screen Sharing / VNC
+            p(
+                r"screensharingd(?:\[\d+\])?: Authentication: FAILED :: User Name: (?P<user>.*?) :: Viewer Address: (?P<ip>\S+)",
+                "screensharing",
+                AuthOutcome::Failure,
+            ),
+            p(
+                r"screensharingd(?:\[\d+\])?: Authentication: SUCCEEDED :: User Name: (?P<user>.*?) :: Viewer Address: (?P<ip>\S+)",
+                "screensharing",
+                AuthOutcome::Success,
+            ),
+        ]
+    })
+}
+
+/// Recognises authentication success/failure lines from sshd, sudo, su and
+/// macOS screen sharing. Works on syslog, journald (`journalctl -o short`)
+/// and macOS `log stream --style syslog` output.
+pub fn parse_auth(line: &str) -> Option<AuthInfo> {
+    for p in patterns() {
+        if let Some(c) = p.re.captures(line) {
+            let user =
+                c.name("user").or_else(|| c.name("user2")).map(|m| m.as_str().to_string()).filter(|u| !u.is_empty());
+            let src_ip = c.name("ip").and_then(|m| m.as_str().parse::<IpAddr>().ok());
+            return Some(AuthInfo { service: p.service.to_string(), outcome: p.outcome, user, src_ip });
+        }
+    }
+    None
+}
+
+/// Turns one log line into events: always a `LogLine`, plus an `Auth` event
+/// when the line is an authentication result.
+pub fn line_events(source: &str, line: &str) -> Vec<HostEvent> {
+    let ts = Utc::now();
+    let mut v = vec![HostEvent::LogLine { ts, source: source.to_string(), line: line.to_string() }];
+    if let Some(a) = parse_auth(line) {
+        v.push(HostEvent::Auth {
+            ts,
+            service: a.service,
+            outcome: a.outcome,
+            user: a.user,
+            src_ip: a.src_ip,
+            line: line.to_string(),
+        });
+    }
+    v
+}
+
+/// Follows a log file like `tail -F`: survives rotation and truncation.
+pub struct FileTail {
+    path: PathBuf,
+    reader: Option<BufReader<File>>,
+    pos: u64,
+    id: Option<(u64, u64)>,
+    from_start: bool,
+    started: bool,
+    partial: String,
+    warned: bool,
+}
+
+#[cfg(unix)]
+fn file_id(md: &std::fs::Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Some((md.dev(), md.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_id(_md: &std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+const MAX_LINES_PER_POLL: usize = 50_000;
+
+impl FileTail {
+    pub fn new(path: &Path, from_start: bool) -> Self {
+        FileTail {
+            path: path.to_path_buf(),
+            reader: None,
+            pos: 0,
+            id: None,
+            from_start,
+            started: false,
+            partial: String::new(),
+            warned: false,
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn open(&mut self, seek_end: bool) -> bool {
+        match File::open(&self.path) {
+            Ok(f) => {
+                let md = f.metadata().ok();
+                self.id = md.as_ref().and_then(file_id);
+                let mut r = BufReader::new(f);
+                self.pos = if seek_end { r.seek(SeekFrom::End(0)).unwrap_or(0) } else { 0 };
+                self.reader = Some(r);
+                self.partial.clear();
+                self.warned = false;
+                true
+            }
+            Err(e) => {
+                if !self.warned {
+                    tracing::warn!("cannot open log {}: {e}", self.path.display());
+                    self.warned = true;
+                }
+                false
+            }
+        }
+    }
+
+    /// Appends complete new lines to `out`.
+    pub fn poll(&mut self, out: &mut Vec<String>) {
+        if self.reader.is_none() {
+            // Skip existing content only for a file that exists when we start;
+            // a file that appears later is read from its beginning.
+            let seek_end = !self.started && !self.from_start;
+            self.started = true;
+            if !self.open(seek_end) {
+                return;
+            }
+        }
+        // Rotation (new inode) or truncation (shorter than our position).
+        if let Ok(md) = std::fs::metadata(&self.path) {
+            let rotated = file_id(&md).is_some() && file_id(&md) != self.id;
+            if rotated || md.len() < self.pos {
+                self.drain(out); // finish the old file first
+                if !self.open(false) {
+                    return;
+                }
+            }
+        }
+        self.drain(out);
+    }
+
+    fn drain(&mut self, out: &mut Vec<String>) {
+        let Some(r) = self.reader.as_mut() else { return };
+        let mut buf = String::new();
+        let mut n = 0;
+        while n < MAX_LINES_PER_POLL {
+            buf.clear();
+            match r.read_line(&mut buf) {
+                Ok(0) => break,
+                Ok(len) => {
+                    self.pos += len as u64;
+                    if buf.ends_with('\n') {
+                        self.partial.push_str(buf.trim_end_matches(['\r', '\n']));
+                        out.push(std::mem::take(&mut self.partial));
+                        n += 1;
+                    } else {
+                        self.partial.push_str(&buf);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("reading {}: {e}", self.path.display());
+                    self.reader = None;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Runs a shell command and streams its stdout lines to `tx` (restarting it
+/// with back-off if it exits) until `stop` is set.
+pub fn spawn_command_source(
+    cmd: String,
+    tx: Sender<(String, String)>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ids-logcmd".into())
+        .spawn(move || {
+            let mut backoff = 5u64;
+            while !stop.load(Ordering::Relaxed) {
+                let child = Command::new("sh").arg("-c").arg(&cmd).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
+                let mut child = match child {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!("log command failed to start ({cmd}): {e}");
+                        sleep_until(&stop, backoff);
+                        backoff = (backoff * 2).min(300);
+                        continue;
+                    }
+                };
+                tracing::info!("following command output: {cmd}");
+                let stdout = child.stdout.take().expect("piped stdout");
+                let started = std::time::Instant::now();
+                for line in BufReader::new(stdout).lines() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(line) = line else { break };
+                    if tx.send((cmd.clone(), line)).is_err() {
+                        let _ = child.kill();
+                        return;
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if started.elapsed() > Duration::from_secs(60) {
+                    backoff = 5;
+                }
+                tracing::warn!("log command exited; restarting in {backoff}s: {cmd}");
+                sleep_until(&stop, backoff);
+                backoff = (backoff * 2).min(300);
+            }
+        })
+        .expect("spawn log command thread")
+}
+
+fn sleep_until(stop: &AtomicBool, secs: u64) {
+    for _ in 0..secs * 10 {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn ip(s: &str) -> Option<IpAddr> {
+        Some(s.parse().unwrap())
+    }
+
+    #[test]
+    fn parses_ssh_lines() {
+        let a = parse_auth("Dec 17 10:00:01 host sshd[123]: Failed password for root from 203.0.113.9 port 51234 ssh2")
+            .unwrap();
+        assert_eq!((a.outcome, a.user.as_deref(), a.src_ip), (AuthOutcome::Failure, Some("root"), ip("203.0.113.9")));
+
+        let a = parse_auth("sshd[9]: Invalid user oracle from 2001:db8::1 port 22").unwrap();
+        assert_eq!((a.user.as_deref(), a.src_ip), (Some("oracle"), ip("2001:db8::1")));
+
+        // Counted via the "Invalid user" line instead.
+        assert!(parse_auth("sshd[9]: Failed password for invalid user oracle from 1.2.3.4 port 22 ssh2").is_none());
+        // ...but a real user whose name starts with "in" is still counted.
+        assert!(parse_auth("sshd[9]: Failed password for ingrid from 1.2.3.4 port 22 ssh2").is_some());
+
+        let a = parse_auth("2026-12-17 10:00:00.000 host sshd[77]: Accepted publickey for alice from 10.0.0.5 port 50000 ssh2: ED25519").unwrap();
+        assert_eq!((a.outcome, a.user.as_deref()), (AuthOutcome::Success, Some("alice")));
+    }
+
+    #[test]
+    fn parses_sudo_su_vnc() {
+        let a = parse_auth("Dec 17 10:00:01 host sudo[5]:     bob : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/sh").unwrap();
+        assert_eq!((a.service.as_str(), a.user.as_deref()), ("sudo", Some("bob")));
+        let a = parse_auth("su[1]: FAILED SU (to root) eve on pts/1").unwrap();
+        assert_eq!(a.user.as_deref(), Some("eve"));
+        let a = parse_auth("screensharingd[88]: Authentication: FAILED :: User Name: admin :: Viewer Address: 198.51.100.4 :: Type: DH").unwrap();
+        assert_eq!((a.service.as_str(), a.src_ip), ("screensharing", ip("198.51.100.4")));
+        assert!(parse_auth("kernel: eth0 link up").is_none());
+    }
+
+    #[test]
+    fn line_events_emit_auth() {
+        let evs = line_events("auth.log", "sshd[1]: Failed password for root from 1.2.3.4 port 1 ssh2");
+        assert_eq!(evs.len(), 2);
+        assert_eq!(line_events("auth.log", "hello").len(), 1);
+    }
+
+    #[test]
+    fn tail_follows_appends_rotation_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.log");
+        std::fs::write(&path, "old line\n").unwrap();
+        let mut t = FileTail::new(&path, false);
+        let mut out = Vec::new();
+        t.poll(&mut out);
+        assert!(out.is_empty(), "starts at end of file");
+
+        let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(f, "one\ntw").unwrap();
+        t.poll(&mut out);
+        assert_eq!(out, vec!["one"]);
+        writeln!(f, "o").unwrap();
+        t.poll(&mut out);
+        assert_eq!(out, vec!["one", "two"]);
+
+        // Rotation: rename and create a new file.
+        std::fs::rename(&path, dir.path().join("auth.log.1")).unwrap();
+        std::fs::write(&path, "three\n").unwrap();
+        t.poll(&mut out);
+        assert_eq!(out.last().unwrap(), "three");
+
+        // Truncation.
+        std::fs::write(&path, "").unwrap();
+        t.poll(&mut out);
+        std::fs::write(&path, "four\n").unwrap();
+        t.poll(&mut out);
+        assert_eq!(out.last().unwrap(), "four");
+    }
+
+    #[test]
+    fn tail_reads_files_created_later_from_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.log");
+        let mut t = FileTail::new(&path, false);
+        let mut out = Vec::new();
+        t.poll(&mut out);
+        std::fs::write(&path, "a\nb\n").unwrap();
+        t.poll(&mut out);
+        assert_eq!(out, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn command_source_streams_lines() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        let h = spawn_command_source("printf 'x\\ny\\n'".into(), tx, stop.clone());
+        let a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!((a.1.as_str(), b.1.as_str()), ("x", "y"));
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+}

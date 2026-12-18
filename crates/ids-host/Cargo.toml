@@ -1,0 +1,23 @@
+[package]
+name = "ids-host"
+description = "Host agent: file integrity, auth log and process monitoring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ids-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+regex.workspace = true
+crossbeam-channel.workspace = true
+sysinfo.workspace = true
+walkdir.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

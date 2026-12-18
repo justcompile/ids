@@ -1,0 +1,264 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::net::IpAddr;
+use std::str::FromStr;
+
+/// Alert severity, ordered from least to most severe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Info,
+    #[default]
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl Severity {
+    pub const ALL: [Severity; 5] =
+        [Severity::Info, Severity::Low, Severity::Medium, Severity::High, Severity::Critical];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Low => "low",
+            Severity::Medium => "medium",
+            Severity::High => "high",
+            Severity::Critical => "critical",
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Severity {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "info" | "informational" => Ok(Severity::Info),
+            "low" => Ok(Severity::Low),
+            "medium" | "med" => Ok(Severity::Medium),
+            "high" => Ok(Severity::High),
+            "critical" | "crit" => Ok(Severity::Critical),
+            other => Err(format!("unknown severity '{other}'")),
+        }
+    }
+}
+
+/// Which kind of sensor observed the activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertSource {
+    Network,
+    Host,
+}
+
+impl AlertSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AlertSource::Network => "network",
+            AlertSource::Host => "host",
+        }
+    }
+}
+
+/// Which detection method raised the alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectionKind {
+    /// A user-defined signature rule matched.
+    Signature,
+    /// A stateful behavioural heuristic fired (scan, flood, brute force...).
+    Behavior,
+    /// A statistical deviation from the learned baseline.
+    Anomaly,
+}
+
+impl DetectionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DetectionKind::Signature => "signature",
+            DetectionKind::Behavior => "behavior",
+            DetectionKind::Anomaly => "anomaly",
+        }
+    }
+}
+
+/// A single alert. Serialises to one JSON object per line (EVE-style),
+/// which is what the JSON-lines sink writes and the HTTP ingest API accepts.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Alert {
+    pub id: String,
+    pub timestamp: DateTime<Utc>,
+    #[serde(default = "default_event_type")]
+    pub event_type: String,
+    /// Name of the sensor/agent that produced the alert (filled by the dispatcher).
+    #[serde(default)]
+    pub sensor: String,
+    pub source: AlertSource,
+    pub kind: DetectionKind,
+    pub severity: Severity,
+    pub rule_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_ip: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub details: serde_json::Value,
+}
+
+fn default_event_type() -> String {
+    "alert".to_string()
+}
+
+impl Alert {
+    pub fn new(
+        source: AlertSource,
+        kind: DetectionKind,
+        severity: Severity,
+        rule_id: impl Into<String>,
+        title: impl Into<String>,
+    ) -> Self {
+        Alert {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: Utc::now(),
+            event_type: default_event_type(),
+            sensor: String::new(),
+            source,
+            kind,
+            severity,
+            rule_id: rule_id.into(),
+            title: title.into(),
+            description: None,
+            src_ip: None,
+            src_port: None,
+            dst_ip: None,
+            dst_port: None,
+            proto: None,
+            tags: Vec::new(),
+            details: serde_json::Value::Null,
+        }
+    }
+
+    pub fn at(mut self, ts: DateTime<Utc>) -> Self {
+        self.timestamp = ts;
+        self
+    }
+
+    pub fn description(mut self, d: impl Into<String>) -> Self {
+        self.description = Some(d.into());
+        self
+    }
+
+    pub fn src(mut self, ip: IpAddr, port: Option<u16>) -> Self {
+        self.src_ip = Some(ip);
+        self.src_port = port.filter(|p| *p != 0);
+        self
+    }
+
+    pub fn dst(mut self, ip: IpAddr, port: Option<u16>) -> Self {
+        self.dst_ip = Some(ip);
+        self.dst_port = port.filter(|p| *p != 0);
+        self
+    }
+
+    pub fn proto(mut self, p: impl Into<String>) -> Self {
+        self.proto = Some(p.into());
+        self
+    }
+
+    pub fn tags<I, S>(mut self, tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.tags.extend(tags.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds a key to the `details` object (creating it if needed).
+    pub fn detail(mut self, key: &str, value: impl Serialize) -> Self {
+        if !self.details.is_object() {
+            self.details = serde_json::Value::Object(Default::default());
+        }
+        if let (Some(obj), Ok(v)) = (self.details.as_object_mut(), serde_json::to_value(value)) {
+            obj.insert(key.to_string(), v);
+        }
+        self
+    }
+
+    /// One-line human readable rendering used by the console sink.
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "[{}] {} {} ({})",
+            self.severity.as_str().to_uppercase(),
+            self.rule_id,
+            self.title,
+            self.kind.as_str()
+        );
+        match (self.src_ip, self.dst_ip) {
+            (Some(src), Some(dst)) => {
+                s.push_str(&format!(" {} -> {}", fmt_endpoint(src, self.src_port), fmt_endpoint(dst, self.dst_port)));
+            }
+            (Some(src), None) => s.push_str(&format!(" from {}", fmt_endpoint(src, self.src_port))),
+            (None, Some(dst)) => s.push_str(&format!(" to {}", fmt_endpoint(dst, self.dst_port))),
+            (None, None) => {}
+        }
+        if let Some(p) = &self.proto {
+            s.push_str(&format!(" [{p}]"));
+        }
+        s
+    }
+}
+
+fn fmt_endpoint(ip: IpAddr, port: Option<u16>) -> String {
+    match (ip, port) {
+        (IpAddr::V6(v6), Some(p)) => format!("[{v6}]:{p}"),
+        (ip, Some(p)) => format!("{ip}:{p}"),
+        (ip, None) => ip.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn severity_order_and_parse() {
+        assert!(Severity::Critical > Severity::High);
+        assert!(Severity::Info < Severity::Low);
+        assert_eq!("HIGH".parse::<Severity>().unwrap(), Severity::High);
+        assert!("bogus".parse::<Severity>().is_err());
+    }
+
+    #[test]
+    fn alert_json_roundtrip() {
+        let a = Alert::new(AlertSource::Network, DetectionKind::Signature, Severity::High, "NET-1", "test")
+            .src("10.0.0.1".parse().unwrap(), Some(1234))
+            .dst("10.0.0.2".parse().unwrap(), Some(80))
+            .proto("tcp")
+            .detail("uri", "/x");
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(json.contains("\"severity\":\"high\""));
+        let back: Alert = serde_json::from_str(&json).unwrap();
+        assert_eq!(a, back);
+        assert!(a.summary().contains("10.0.0.1:1234 -> 10.0.0.2:80"));
+    }
+}

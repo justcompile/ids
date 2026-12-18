@@ -1,0 +1,6 @@
+/target
+*.jsonl
+*.pcap
+*.pcapng
+fim-baseline.json
+anomaly-baseline.json

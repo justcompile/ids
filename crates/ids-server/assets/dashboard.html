@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IDS · Intrusion detection console</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --wash: #f2f2f2;
+  --text: #191919;
+  --text-2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --ring: rgba(11, 11, 11, 0.10);
+  --shadow: 0 6px 24px rgba(0, 0, 0, 0.10);
+  /* Severity: one-hue ordinal ramp, validated (light: info lightest → critical darkest). */
+  --sev-info: #f0a088;
+  --sev-low: #e8775a;
+  --sev-medium: #d64f3c;
+  --sev-high: #b0302a;
+  --sev-critical: #7a1a1a;
+  /* Categorical slots 1–3 (validated all-pairs). */
+  --series-1: #257de0;
+  --series-2: #f47230;
+  --series-3: #00b894;
+  --good: #0aac23;
+  --bad: #dc3c3d;
+  --focus: #257de0;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface: #191919; --wash: #232323; --text: #efefef; --text-2: #9c9c9c;
+    --grid: #303030; --axis: #474747; --ring: rgba(255, 255, 255, 0.10); --shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+    --sev-info: #8a2a22; --sev-low: #b8402f; --sev-medium: #e0583f; --sev-high: #f08a6c; --sev-critical: #f8bfa8;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --focus: #338ced;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface: #191919; --wash: #232323; --text: #efefef; --text-2: #9c9c9c;
+  --grid: #303030; --axis: #474747; --ring: rgba(255, 255, 255, 0.10); --shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  --sev-info: #8a2a22; --sev-low: #b8402f; --sev-medium: #e0583f; --sev-high: #f08a6c; --sev-critical: #f8bfa8;
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --focus: #338ced;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--page); color: var(--text); font-size: 14px; line-height: 1.45; }
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.wrap { max-width: 1440px; margin: 0 auto; padding: 20px 24px 48px; }
+
+header { display: flex; align-items: center; gap: 16px; margin-bottom: 18px; }
+header h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -0.01em; }
+header .sub { color: var(--text-2); font-size: 13px; }
+header .spacer { flex: 1; }
+.live { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
+.live .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--axis); }
+.live.on .dot { background: var(--good); }
+.live.off .dot { background: var(--bad); }
+.btn { background: var(--surface); border: 1px solid var(--ring); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+.btn:hover { background: var(--wash); }
+.btn[aria-pressed="true"] { background: var(--wash); font-weight: 600; }
+
+.filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 16px; }
+.filters label { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 13px; }
+.filters select, .filters input {
+  background: var(--surface); border: 1px solid var(--ring); border-radius: 8px; padding: 6px 10px; color: var(--text);
+}
+.filters input[type="search"] { width: 260px; }
+
+.tiles { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+.tile, .card { background: var(--surface); border: 1px solid var(--ring); border-radius: 12px; }
+.tile { padding: 14px 16px; }
+.tile .label { color: var(--text-2); font-size: 13px; }
+.tile .value { font-size: 26px; font-weight: 600; margin-top: 2px; letter-spacing: -0.01em; }
+.tile .note { color: var(--text-2); font-size: 12px; margin-top: 2px; min-height: 17px; }
+
+.grid { display: grid; gap: 12px; margin-bottom: 12px; }
+.grid.main { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
+.grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.card { padding: 16px; min-width: 0; }
+.card h2 { font-size: 14px; font-weight: 600; margin: 0; }
+.card .head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.card .head .sub { color: var(--text-2); font-size: 12px; }
+.card .head .spacer { flex: 1; }
+.muted { color: var(--text-2); }
+.empty { color: var(--text-2); font-size: 13px; padding: 20px 0; text-align: center; }
+
+.legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--text-2); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
+.sdot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+
+#timeline svg { display: block; width: 100%; height: auto; }
+#timeline text { font-size: 11px; fill: var(--text-2); font-variant-numeric: tabular-nums; }
+
+.seg { display: flex; gap: 2px; height: 28px; margin: 4px 0 10px; }
+.seg div { border-radius: 4px; color: #fff; font-size: 12px; font-weight: 600; display: flex; align-items: center; padding-left: 8px; white-space: nowrap; overflow: hidden; min-width: 2px; }
+.kv { display: grid; grid-template-columns: 1fr auto; gap: 4px 12px; font-size: 13px; margin-top: 14px; }
+.kv .k { display: inline-flex; align-items: center; gap: 8px; color: var(--text-2); }
+.kv .v { text-align: right; font-variant-numeric: tabular-nums; }
+.subhead { font-size: 12px; color: var(--text-2); margin: 16px 0 6px; font-weight: 600; text-transform: none; }
+
+.bars { display: flex; flex-direction: column; gap: 10px; }
+.bar-row { cursor: pointer; border-radius: 6px; padding: 2px 4px; margin: 0 -4px; }
+.bar-row:hover { background: var(--wash); }
+.bar-row .name { font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar-row .name code { color: var(--text-2); font-size: 12px; margin-right: 6px; }
+.bar-line { display: flex; align-items: center; gap: 8px; margin-top: 3px; }
+.bar { height: 10px; border-radius: 0 4px 4px 0; background: var(--series-1); min-width: 2px; }
+.bar-line .n { font-size: 12px; color: var(--text); font-variant-numeric: tabular-nums; }
+
+.sensors { width: 100%; border-collapse: collapse; font-size: 13px; }
+.sensors td { padding: 6px 4px; border-top: 1px solid var(--grid); vertical-align: top; }
+.sensors tr:first-child td { border-top: 0; }
+.status { display: inline-flex; align-items: center; gap: 6px; }
+.status.on .sdot { background: var(--good); }
+.status.off .sdot { background: var(--axis); }
+
+table.alerts { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; }
+table.alerts th { text-align: left; font-weight: 600; color: var(--text-2); font-size: 12px; padding: 8px 8px; border-bottom: 1px solid var(--grid); }
+table.alerts td { padding: 8px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.alerts tbody tr { cursor: pointer; }
+table.alerts tbody tr:hover, table.alerts tbody tr:focus { background: var(--wash); outline: none; }
+table.alerts td.num, .mono { font-variant-numeric: tabular-nums; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.sev { display: inline-flex; align-items: center; gap: 6px; }
+@keyframes flash { from { background: var(--wash); } to { background: transparent; } }
+tr.new { animation: flash 2.5s ease-out; }
+.pill { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--ring); color: var(--text-2); }
+
+#tip { position: fixed; pointer-events: none; z-index: 50; background: var(--surface); border: 1px solid var(--ring); border-radius: 8px;
+  box-shadow: var(--shadow); padding: 8px 10px; font-size: 12px; min-width: 140px; display: none; }
+#tip .t { font-weight: 600; margin-bottom: 4px; }
+#tip .r { display: flex; align-items: center; gap: 8px; justify-content: space-between; }
+#tip .r span:first-child { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+
+.data-table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.data-table th, .data-table td { padding: 4px 6px; border-bottom: 1px solid var(--grid); text-align: right; }
+.data-table th:first-child, .data-table td:first-child { text-align: left; }
+.scroll { max-height: 220px; overflow: auto; }
+
+#drawer { position: fixed; top: 0; right: 0; height: 100%; width: min(560px, 100%); background: var(--surface); border-left: 1px solid var(--ring);
+  box-shadow: var(--shadow); transform: translateX(105%); transition: transform .18s ease; z-index: 40; display: flex; flex-direction: column; }
+#drawer.open { transform: none; }
+#drawer .top { padding: 16px 20px; border-bottom: 1px solid var(--grid); display: flex; gap: 12px; align-items: flex-start; }
+#drawer .top h3 { margin: 0; font-size: 16px; flex: 1; }
+#drawer .body { padding: 16px 20px; overflow: auto; flex: 1; }
+#drawer dl { display: grid; grid-template-columns: 120px 1fr; gap: 6px 12px; margin: 0 0 16px; font-size: 13px; }
+#drawer dt { color: var(--text-2); }
+#drawer dd { margin: 0; word-break: break-word; }
+#drawer pre { background: var(--wash); border-radius: 8px; padding: 12px; font-size: 12px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+footer { color: var(--text-2); font-size: 12px; margin-top: 16px; }
+
+@media (max-width: 1100px) {
+  .tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .grid.main, .grid.three { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 640px) {
+  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .wrap { padding: 12px; }
+  .hide-sm { display: none; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Intrusion detection console</h1>
+      <div class="sub" id="subtitle">Network and host alerts</div>
+    </div>
+    <div class="spacer"></div>
+    <span class="live" id="live" role="status"><span class="dot"></span><span id="live-text">Connecting…</span></span>
+    <button class="btn" id="pause" aria-pressed="false" title="Stop adding live alerts to the table">Pause live</button>
+    <button class="btn" id="theme" title="Switch colour theme">Theme: auto</button>
+  </header>
+
+  <form class="filters" id="filters" onsubmit="return false" aria-label="Filter alerts">
+    <label>Severity
+      <select name="severity">
+        <option value="">Any</option>
+        <option value="low">Low and above</option>
+        <option value="medium">Medium and above</option>
+        <option value="high">High and above</option>
+        <option value="critical">Critical only</option>
+      </select>
+    </label>
+    <label>Source
+      <select name="source"><option value="">All</option><option value="network">Network</option><option value="host">Host</option></select>
+    </label>
+    <label>Method
+      <select name="kind"><option value="">All</option><option value="signature">Signature</option><option value="behavior">Behaviour</option><option value="anomaly">Anomaly</option></select>
+    </label>
+    <label>Sensor
+      <select name="sensor" id="sensor-filter"><option value="">All</option></select>
+    </label>
+    <input type="search" name="q" placeholder="Search rule, title, IP, tag…" aria-label="Search alerts">
+    <button class="btn" type="button" id="clear">Clear</button>
+  </form>
+
+  <section class="tiles" aria-label="Summary">
+    <div class="tile"><div class="label">Alerts</div><div class="value" id="k-alerts">–</div><div class="note" id="k-alerts-note"></div></div>
+    <div class="tile"><div class="label">Critical and high</div><div class="value" id="k-crit">–</div><div class="note" id="k-crit-note"></div></div>
+    <div class="tile"><div class="label">Sensors online</div><div class="value" id="k-sensors">–</div><div class="note" id="k-sensors-note"></div></div>
+    <div class="tile"><div class="label">Packets inspected</div><div class="value" id="k-packets">–</div><div class="note" id="k-packets-note"></div></div>
+    <div class="tile"><div class="label">Host events</div><div class="value" id="k-host">–</div><div class="note" id="k-host-note"></div></div>
+  </section>
+
+  <section class="grid main">
+    <div class="card">
+      <div class="head">
+        <h2>Alerts per minute</h2><span class="sub" id="tl-range"></span>
+        <div class="spacer"></div>
+        <button class="btn" id="tl-table" aria-pressed="false">Table</button>
+      </div>
+      <div class="legend" id="tl-legend" aria-hidden="true"></div>
+      <div id="timeline" style="margin-top:8px"></div>
+      <div id="timeline-table" class="scroll" hidden></div>
+    </div>
+    <div class="card">
+      <div class="head"><h2>Detection method</h2></div>
+      <div class="seg" id="kinds" role="img"></div>
+      <div class="legend" id="kinds-legend"></div>
+      <div class="subhead">By severity</div>
+      <div class="kv" id="sev-list" style="margin-top:0"></div>
+      <div class="subhead">By source</div>
+      <div class="kv" id="src-list" style="margin-top:0"></div>
+    </div>
+  </section>
+
+  <section class="grid three">
+    <div class="card"><div class="head"><h2>Top rules</h2><span class="sub">click to filter</span></div><div class="bars" id="top-rules"></div></div>
+    <div class="card"><div class="head"><h2>Top source addresses</h2><span class="sub">click to filter</span></div><div class="bars" id="top-sources"></div></div>
+    <div class="card"><div class="head"><h2>Sensors and agents</h2></div><div id="sensors"></div></div>
+  </section>
+
+  <section class="card">
+    <div class="head">
+      <h2>Alerts</h2><span class="sub" id="alerts-sub"></span>
+      <div class="spacer"></div>
+      <span class="pill" id="pending" hidden></span>
+    </div>
+    <table class="alerts" aria-label="Alerts">
+      <colgroup>
+        <col style="width:150px"><col style="width:96px"><col style="width:150px"><col><col style="width:170px" class="hide-sm"><col style="width:170px" class="hide-sm"><col style="width:120px" class="hide-sm">
+      </colgroup>
+      <thead><tr><th>Time</th><th>Severity</th><th>Rule</th><th>Title</th><th class="hide-sm">Source</th><th class="hide-sm">Destination</th><th class="hide-sm">Sensor</th></tr></thead>
+      <tbody id="alert-rows"></tbody>
+    </table>
+    <div class="empty" id="alerts-empty" hidden></div>
+  </section>
+
+  <footer id="footer"></footer>
+</div>
+
+<aside id="drawer" aria-hidden="true" aria-labelledby="d-title" role="dialog">
+  <div class="top">
+    <h3 id="d-title"></h3>
+    <button class="btn" id="d-close" aria-label="Close details">Close</button>
+  </div>
+  <div class="body" id="d-body"></div>
+</aside>
+<div id="tip" role="tooltip"></div>
+
+<script>
+"use strict";
+const SEVS = ["info", "low", "medium", "high", "critical"];
+const SEV_LABEL = { info: "Info", low: "Low", medium: "Medium", high: "High", critical: "Critical" };
+const KINDS = [["signature", "Signature", "--series-1"], ["behavior", "Behaviour", "--series-2"], ["anomaly", "Anomaly", "--series-3"]];
+const MAX_ROWS = 500;
+
+const state = {
+  filters: { severity: "", source: "", kind: "", sensor: "", q: "" },
+  alerts: [], matched: 0, stats: null, paused: false, pending: 0, showTable: false, open: null,
+};
+
+const $ = (s) => document.querySelector(s);
+
+// All dynamic text goes through textContent; alert fields are attacker-controlled.
+function el(tag, props, ...kids) {
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k === "class") n.className = v;
+    else if (k === "text") n.textContent = v;
+    else if (k === "style") n.setAttribute("style", v);
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v);
+    else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c !== null && c !== undefined && c !== false) n.append(c instanceof Node ? c : String(c));
+  return n;
+}
+function svgEl(tag, attrs) {
+  const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+  return n;
+}
+const sevVar = (s) => `var(--sev-${s})`;
+const sevMark = (s) => el("span", { class: "sev" }, el("span", { class: "sdot", style: `background:${sevVar(s)}` }), SEV_LABEL[s] || s);
+
+const nf = new Intl.NumberFormat();
+const cf = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const fmtN = (n) => (n >= 10000 ? cf.format(n) : nf.format(n));
+function fmtBytes(b) {
+  const u = ["B", "KB", "MB", "GB", "TB"]; let i = 0;
+  while (b >= 1000 && i < u.length - 1) { b /= 1000; i++; }
+  return `${b >= 100 || i === 0 ? Math.round(b) : b.toFixed(1)} ${u[i]}`;
+}
+function fmtTime(iso, withDate) {
+  const d = new Date(iso);
+  const today = new Date().toDateString() === d.toDateString();
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  return today && !withDate ? t : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${t}`;
+}
+const hhmm = (iso) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+function ago(iso) {
+  const s = Math.max(0, (Date.now() - new Date(iso)) / 1000);
+  if (s < 60) return `${Math.round(s)}s ago`;
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+function dur(secs) {
+  const d = Math.floor(secs / 86400), h = Math.floor((secs % 86400) / 3600), m = Math.floor((secs % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m`;
+}
+function endpoint(ip, port) {
+  if (!ip) return "–";
+  if (!port) return ip;
+  return ip.includes(":") ? `[${ip}]:${port}` : `${ip}:${port}`;
+}
+
+// ------------------------------------------------------------------ tooltip
+const tip = $("#tip");
+function showTip(evt, build) {
+  tip.replaceChildren(...build());
+  tip.style.display = "block";
+  const pad = 14, r = tip.getBoundingClientRect();
+  let x = evt.clientX + pad, y = evt.clientY + pad;
+  if (x + r.width > innerWidth - 8) x = evt.clientX - r.width - pad;
+  if (y + r.height > innerHeight - 8) y = evt.clientY - r.height - pad;
+  tip.style.left = `${Math.max(8, x)}px`;
+  tip.style.top = `${Math.max(8, y)}px`;
+}
+const hideTip = () => { tip.style.display = "none"; };
+const tipRow = (mark, label, value) => el("div", { class: "r" }, el("span", {}, mark, label), el("span", { text: value }));
+
+// ------------------------------------------------------------------ data
+function query() {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(state.filters)) if (v) p.set(k, v);
+  return p.toString();
+}
+async function getJSON(url) {
+  const r = await fetch(url, { cache: "no-store" });
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  return r.json();
+}
+async function loadAlerts() {
+  const a = await getJSON(`/api/alerts?limit=${MAX_ROWS}&${query()}`);
+  state.alerts = a.alerts; state.matched = a.matched; state.pending = 0;
+  renderAlerts();
+}
+async function loadStats() {
+  state.stats = await getJSON(`/api/stats?${query()}`);
+  renderStats();
+}
+async function loadAll() {
+  try { await Promise.all([loadAlerts(), loadStats()]); } catch (e) { console.warn(e); }
+}
+let statsTimer = null;
+function scheduleStats(delay = 1200) {
+  if (statsTimer) return;
+  statsTimer = setTimeout(async () => { statsTimer = null; try { await loadStats(); } catch (e) { console.warn(e); } }, delay);
+}
+
+// Mirrors the server-side filter for alerts arriving over the stream.
+function matches(a) {
+  const f = state.filters;
+  if (f.severity && SEVS.indexOf(a.severity) < SEVS.indexOf(f.severity)) return false;
+  if (f.source && a.source !== f.source) return false;
+  if (f.kind && a.kind !== f.kind) return false;
+  if (f.sensor && a.sensor !== f.sensor) return false;
+  const q = f.q.trim().toLowerCase();
+  if (q) {
+    const hay = [a.rule_id, a.title, a.description, a.src_ip, a.dst_ip, ...(a.tags || [])].filter(Boolean).join("\n").toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+
+// ------------------------------------------------------------------ render: stats
+function renderStats() {
+  const s = state.stats;
+  if (!s) return;
+  const bySev = s.by_severity;
+  const hiCount = (bySev.critical || 0) + (bySev.high || 0);
+  $("#k-alerts").textContent = fmtN(s.matched);
+  $("#k-alerts-note").textContent = s.stored >= s.matched && s.total_received > s.stored ? `latest ${fmtN(s.stored)} of ${fmtN(s.total_received)} kept` : "in view";
+  $("#k-crit").textContent = fmtN(hiCount);
+  $("#k-crit-note").textContent = bySev.critical ? `${fmtN(bySev.critical)} critical` : "none critical";
+  $("#k-sensors").textContent = `${s.sensors_online} / ${s.sensors.length}`;
+  $("#k-sensors-note").textContent = s.sensors.length ? `${s.sensors.length - s.sensors_online} offline` : "none connected";
+  $("#k-packets").textContent = fmtN(s.totals.packets);
+  $("#k-packets-note").textContent = s.totals.bytes ? `${fmtBytes(s.totals.bytes)} · ${fmtN(s.totals.flows_total)} flows` : "";
+  $("#k-host").textContent = fmtN(s.totals.host_events);
+  $("#k-host-note").textContent = "processes, files, auth, logs";
+  $("#footer").textContent = `Server up ${dur(s.uptime_secs)} · ${fmtN(s.stored)} alerts in memory · ${fmtN(s.total_received)} received since start`;
+
+  // sensor filter options (keep selection)
+  const sel = $("#sensor-filter"), cur = state.filters.sensor;
+  const names = s.sensors.map((x) => x.name);
+  if (cur && !names.includes(cur)) names.push(cur);
+  const existing = [...sel.options].slice(1).map((o) => o.value);
+  if (existing.join("\n") !== names.join("\n")) {
+    sel.replaceChildren(el("option", { value: "", text: "All" }), ...names.map((n) => el("option", { value: n, text: n })));
+    sel.value = cur;
+  }
+
+  renderTimeline();
+  renderKinds();
+  renderBars("#top-rules", s.top_rules.map((r) => ({ key: r.rule_id, code: r.rule_id, label: r.title, n: r.count, sev: r.severity })), "No rules have fired.");
+  renderBars("#top-sources", s.top_sources.map((r) => ({ key: r.ip, label: r.ip, n: r.count })), "No source addresses yet.");
+  renderSensors();
+}
+
+function niceTicks(max) {
+  if (max <= 0) return [0, 1];
+  const raw = max / 4, mag = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw);
+  const ticks = [];
+  for (let v = 0; v <= max + step * 0.999; v += step) ticks.push(Math.round(v));
+  return ticks;
+}
+
+function renderTimeline() {
+  const tl = state.stats.timeline, buckets = tl.buckets;
+  const host = $("#timeline");
+  $("#tl-range").textContent = `${fmtTime(tl.start, true)} – ${hhmm(tl.end)}`;
+  $("#tl-legend").replaceChildren(...[...SEVS].reverse().map((k) => el("span", {}, el("span", { class: "sw", style: `background:${sevVar(k)}` }), SEV_LABEL[k])));
+
+  const W = Math.max(320, host.clientWidth || 800), H = 220;
+  const m = { l: 40, r: 6, t: 10, b: 26 };
+  const pw = W - m.l - m.r, ph = H - m.t - m.b;
+  const totals = buckets.map((b) => SEVS.reduce((s, k) => s + b[k], 0));
+  const ticks = niceTicks(Math.max(...totals));
+  const top = ticks[ticks.length - 1];
+  const y = (v) => m.t + ph - (v / top) * ph;
+  const total = totals.reduce((a, b) => a + b, 0);
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, role: "img",
+    "aria-label": `Stacked columns of alerts per minute by severity; ${total} alerts in the last 60 minutes. Use the Table button for the values.` });
+
+  for (const t of ticks) {
+    svg.append(svgEl("line", { x1: m.l, x2: W - m.r, y1: y(t), y2: y(t), stroke: t === 0 ? "var(--axis)" : "var(--grid)", "stroke-width": 1, "shape-rendering": "crispEdges" }));
+    const lbl = svgEl("text", { x: m.l - 6, y: y(t) + 4, "text-anchor": "end" });
+    lbl.textContent = fmtN(t);
+    svg.append(lbl);
+  }
+  const band = pw / buckets.length;
+  const bw = Math.min(24, Math.max(2, band - 2));
+  const hover = svgEl("rect", { x: 0, y: m.t, width: band, height: ph, fill: "var(--wash)", visibility: "hidden" });
+  svg.append(hover);
+
+  buckets.forEach((b, i) => {
+    const x = m.l + i * band + (band - bw) / 2;
+    const segs = SEVS.filter((k) => b[k] > 0);
+    let cursor = y(0);
+    segs.forEach((k, j) => {
+      const h = Math.max(2, (b[k] / top) * ph);
+      const bottom = cursor - (j > 0 ? 2 : 0);
+      const ty = bottom - h;
+      const isTop = j === segs.length - 1;
+      const r = isTop ? Math.min(4, bw / 2, h) : 0;
+      const d = `M${x},${bottom} L${x},${ty + r} Q${x},${ty} ${x + r},${ty} L${x + bw - r},${ty} Q${x + bw},${ty} ${x + bw},${ty + r} L${x + bw},${bottom} Z`;
+      svg.append(svgEl("path", { d, fill: sevVar(k) }));
+      cursor = ty;
+    });
+    if (i % 10 === 0) {
+      const lbl = svgEl("text", { x: m.l + i * band, y: H - 8 });
+      lbl.textContent = hhmm(b.t);
+      svg.append(lbl);
+    }
+    const hit = svgEl("rect", { x: m.l + i * band, y: m.t, width: band, height: ph, fill: "transparent" });
+    hit.addEventListener("mousemove", (e) => {
+      hover.setAttribute("x", m.l + i * band);
+      hover.setAttribute("visibility", "visible");
+      const end = new Date(new Date(b.t).getTime() + 60000).toISOString();
+      showTip(e, () => {
+        const rows = [...SEVS].reverse().filter((k) => b[k] > 0).map((k) =>
+          tipRow(el("span", { class: "sw", style: `background:${sevVar(k)}` }), SEV_LABEL[k], nf.format(b[k])));
+        return [el("div", { class: "t", text: `${hhmm(b.t)}–${hhmm(end)}` }), ...(rows.length ? rows : [el("div", { class: "muted", text: "No alerts" })]),
+          ...(rows.length > 1 ? [tipRow("", "Total", nf.format(totals[i]))] : [])];
+      });
+    });
+    hit.addEventListener("mouseleave", () => { hover.setAttribute("visibility", "hidden"); hideTip(); });
+    svg.append(hit);
+  });
+  host.replaceChildren(svg);
+
+  // table view
+  const tbl = el("table", { class: "data-table" },
+    el("thead", {}, el("tr", {}, el("th", { text: "Minute" }), ...[...SEVS].reverse().map((k) => el("th", { text: SEV_LABEL[k] })), el("th", { text: "Total" }))),
+    el("tbody", {}, ...buckets.map((b, i) => totals[i] ? el("tr", {}, el("td", { text: hhmm(b.t) }), ...[...SEVS].reverse().map((k) => el("td", { text: nf.format(b[k]) })), el("td", { text: nf.format(totals[i]) })) : null)));
+  $("#timeline-table").replaceChildren(total ? tbl : el("div", { class: "empty", text: "No alerts in this window." }));
+}
+
+function renderKinds() {
+  const s = state.stats, total = KINDS.reduce((a, [k]) => a + (s.by_kind[k] || 0), 0);
+  const seg = $("#kinds");
+  seg.setAttribute("aria-label", KINDS.map(([k, label]) => `${label} ${s.by_kind[k] || 0}`).join(", "));
+  if (!total) {
+    seg.replaceChildren(el("div", { style: "flex:1;background:var(--wash)" }));
+  } else {
+    const parts = KINDS.filter(([k]) => s.by_kind[k] > 0).map(([k, label, color]) => {
+      const n = s.by_kind[k], share = n / total;
+      const d = el("div", { style: `flex:${n};background:var(${color})`, tabindex: 0, "aria-label": `${label}: ${n} (${Math.round(share * 100)}%)` });
+      d.addEventListener("mousemove", (e) => showTip(e, () => [el("div", { class: "t", text: label }), tipRow("", "Alerts", nf.format(n)), tipRow("", "Share", `${Math.round(share * 100)}%`)]));
+      d.addEventListener("mouseleave", hideTip);
+      return [d, share];
+    });
+    seg.replaceChildren(...parts.map(([d]) => d));
+    // Print the share inside a block only when it fits.
+    requestAnimationFrame(() => parts.forEach(([d, share]) => { d.textContent = d.clientWidth >= 44 ? `${Math.round(share * 100)}%` : ""; }));
+  }
+  $("#kinds-legend").replaceChildren(...KINDS.map(([, label, color]) => el("span", {}, el("span", { class: "sw", style: `background:var(${color})` }), label)));
+
+  $("#sev-list").replaceChildren(...[...SEVS].reverse().flatMap((k) => [
+    el("span", { class: "k" }, el("span", { class: "sdot", style: `background:${sevVar(k)}` }), SEV_LABEL[k]),
+    el("span", { class: "v", text: nf.format(s.by_severity[k] || 0) }),
+  ]));
+  $("#src-list").replaceChildren(...["network", "host"].flatMap((k) => [
+    el("span", { class: "k", text: k === "network" ? "Network sensors" : "Host agents" }),
+    el("span", { class: "v", text: nf.format(s.by_source[k] || 0) }),
+  ]));
+}
+
+function renderBars(sel, rows, emptyText) {
+  const host = $(sel);
+  if (!rows.length) { host.replaceChildren(el("div", { class: "empty", text: emptyText })); return; }
+  const max = Math.max(...rows.map((r) => r.n));
+  host.replaceChildren(...rows.map((r) => {
+    const row = el("div", { class: "bar-row", tabindex: 0, role: "button", title: `Filter alerts by ${r.key}` },
+      el("div", { class: "name" }, r.code ? el("code", { text: r.code }) : null, r.code ? r.label : el("span", { class: "mono", text: r.label })),
+      el("div", { class: "bar-line" },
+        el("div", { class: "bar", style: `width:calc((100% - 56px) * ${r.n / max})` }),
+        el("span", { class: "n", text: nf.format(r.n) })));
+    const apply = () => setFilter("q", r.key);
+    row.addEventListener("click", apply);
+    row.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); apply(); } });
+    return row;
+  }));
+}
+
+function renderSensors() {
+  const s = state.stats, host = $("#sensors");
+  if (!s.sensors.length) {
+    host.replaceChildren(el("div", { class: "empty" }, "No sensors yet. Start one with ", el("code", { text: "ids sensor --forward <url>" }), "."));
+    return;
+  }
+  const now = new Date(s.now);
+  host.replaceChildren(el("table", { class: "sensors" }, el("tbody", {}, ...s.sensors.map((x) => {
+    const online = (now - new Date(x.last_seen)) / 1000 <= 60;
+    const st = x.stats || {};
+    const metrics = [st.packets ? `${fmtN(st.packets)} packets` : null, st.host_events ? `${fmtN(st.host_events)} host events` : null, st.capture_drops ? `${fmtN(st.capture_drops)} dropped` : null].filter(Boolean).join(" · ");
+    return el("tr", {},
+      el("td", {}, el("span", { class: `status ${online ? "on" : "off"}` }, el("span", { class: "sdot" }), online ? "Online" : "Offline")),
+      el("td", {}, el("div", { text: x.name, style: "font-weight:600" }), el("div", { class: "muted", text: `${x.role}${x.local ? " · local" : ""} · seen ${ago(x.last_seen)}` }), metrics ? el("div", { class: "muted", text: metrics }) : null),
+      el("td", { class: "num", style: "text-align:right", text: `${fmtN(x.alerts)} alerts` }));
+  }))));
+}
+
+// ------------------------------------------------------------------ render: alerts
+function alertRow(a, fresh) {
+  const tr = el("tr", { tabindex: 0, class: fresh ? "new" : null },
+    el("td", { class: "num", text: fmtTime(a.timestamp), title: a.timestamp }),
+    el("td", {}, sevMark(a.severity)),
+    el("td", { class: "mono", text: a.rule_id, title: `${a.kind} · ${a.source}` }),
+    el("td", { text: a.title, title: a.description || a.title }),
+    el("td", { class: "mono hide-sm", text: endpoint(a.src_ip, a.src_port) }),
+    el("td", { class: "mono hide-sm", text: endpoint(a.dst_ip, a.dst_port) }),
+    el("td", { class: "hide-sm", text: a.sensor || "–" }));
+  tr.addEventListener("click", () => openDrawer(a));
+  tr.addEventListener("keydown", (e) => { if (e.key === "Enter") openDrawer(a); });
+  return tr;
+}
+function renderAlerts() {
+  const body = $("#alert-rows");
+  body.replaceChildren(...state.alerts.map((a) => alertRow(a, false)));
+  updateAlertMeta();
+}
+function updateAlertMeta() {
+  const n = state.alerts.length;
+  $("#alerts-sub").textContent = state.matched > n ? `showing newest ${fmtN(n)} of ${fmtN(state.matched)}` : `${fmtN(state.matched)} total`;
+  const empty = $("#alerts-empty");
+  empty.hidden = n > 0;
+  if (!n) {
+    const filtered = Object.values(state.filters).some(Boolean);
+    empty.replaceChildren(filtered ? "No alerts match these filters." :
+      el("span", {}, "No alerts yet. Feed the console with ", el("code", { text: "ids serve --sensor <iface>" }), ", ", el("code", { text: "--agent" }), " or ", el("code", { text: "--replay demo.pcap" }), "."));
+  }
+  const p = $("#pending");
+  p.hidden = !state.paused || !state.pending;
+  p.textContent = `${state.pending} new while paused`;
+}
+function onAlert(a) {
+  if (!matches(a)) return;
+  scheduleStats();
+  if (state.paused) { state.pending++; updateAlertMeta(); return; }
+  state.alerts.unshift(a);
+  state.matched++;
+  const body = $("#alert-rows");
+  body.prepend(alertRow(a, true));
+  while (state.alerts.length > MAX_ROWS) { state.alerts.pop(); body.lastElementChild?.remove(); }
+  updateAlertMeta();
+}
+
+// ------------------------------------------------------------------ drawer
+function openDrawer(a) {
+  state.open = a;
+  $("#d-title").textContent = a.title;
+  const dl = el("dl", {});
+  const add = (k, v) => { if (v !== undefined && v !== null && v !== "") dl.append(el("dt", { text: k }), el("dd", {}, v)); };
+  add("Severity", sevMark(a.severity));
+  add("Time", `${fmtTime(a.timestamp, true)} (${a.timestamp})`);
+  add("Rule", el("span", { class: "mono", text: a.rule_id }));
+  add("Method", `${a.kind} · ${a.source}`);
+  add("Sensor", a.sensor);
+  add("Source", a.src_ip ? el("span", { class: "mono", text: endpoint(a.src_ip, a.src_port) }) : null);
+  add("Destination", a.dst_ip ? el("span", { class: "mono", text: endpoint(a.dst_ip, a.dst_port) }) : null);
+  add("Protocol", a.proto);
+  add("Tags", (a.tags || []).length ? el("span", {}, ...a.tags.map((t) => el("span", { class: "pill", style: "margin-right:4px", text: t }))) : null);
+  add("Description", a.description);
+  const actions = el("div", { class: "actions" },
+    el("button", { class: "btn", text: "Copy JSON", onclick: (e) => { navigator.clipboard?.writeText(JSON.stringify(a, null, 2)); e.target.textContent = "Copied"; } }),
+    a.src_ip ? el("button", { class: "btn", text: `Show alerts from ${a.src_ip}`, onclick: () => { closeDrawer(); setFilter("q", a.src_ip); } }) : null,
+    el("button", { class: "btn", text: `Show ${a.rule_id} alerts`, onclick: () => { closeDrawer(); setFilter("q", a.rule_id); } }));
+  const details = a.details && Object.keys(a.details).length ? [el("div", { class: "subhead", text: "Details" }), el("pre", { text: JSON.stringify(a.details, null, 2) })] : [];
+  $("#d-body").replaceChildren(actions, dl, ...details);
+  const d = $("#drawer");
+  d.classList.add("open");
+  d.setAttribute("aria-hidden", "false");
+  $("#d-close").focus();
+}
+function closeDrawer() {
+  const d = $("#drawer");
+  d.classList.remove("open");
+  d.setAttribute("aria-hidden", "true");
+  state.open = null;
+}
+
+// ------------------------------------------------------------------ controls
+function setFilter(name, value) {
+  state.filters[name] = value;
+  const f = $("#filters").elements[name];
+  if (f) f.value = value;
+  loadAll();
+}
+let qTimer = null;
+$("#filters").addEventListener("input", (e) => {
+  const { name, value } = e.target;
+  if (!(name in state.filters)) return;
+  state.filters[name] = value;
+  clearTimeout(qTimer);
+  qTimer = setTimeout(loadAll, name === "q" ? 250 : 0);
+});
+$("#clear").addEventListener("click", () => {
+  for (const k of Object.keys(state.filters)) { state.filters[k] = ""; $("#filters").elements[k].value = ""; }
+  loadAll();
+});
+$("#pause").addEventListener("click", (e) => {
+  state.paused = !state.paused;
+  e.target.setAttribute("aria-pressed", String(state.paused));
+  e.target.textContent = state.paused ? "Resume live" : "Pause live";
+  if (!state.paused && state.pending) loadAlerts();
+  updateAlertMeta();
+});
+$("#tl-table").addEventListener("click", (e) => {
+  state.showTable = !state.showTable;
+  e.target.setAttribute("aria-pressed", String(state.showTable));
+  $("#timeline-table").hidden = !state.showTable;
+});
+$("#d-close").addEventListener("click", closeDrawer);
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.open) closeDrawer(); });
+
+const THEMES = ["auto", "light", "dark"];
+function applyTheme(t) {
+  if (t === "auto") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = t;
+  $("#theme").textContent = `Theme: ${t}`;
+  if (state.stats) renderStats();
+}
+// ?theme=light|dark overrides the stored choice (handy for screenshots).
+const urlTheme = new URLSearchParams(location.search).get("theme");
+let theme = THEMES.includes(urlTheme) ? urlTheme : localStorage.getItem("ids-theme") || "auto";
+applyTheme(theme);
+$("#theme").addEventListener("click", () => {
+  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+  localStorage.setItem("ids-theme", theme);
+  applyTheme(theme);
+});
+
+let resizeTimer = null;
+addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => state.stats && renderTimeline(), 150); });
+
+// ------------------------------------------------------------------ live stream
+function setLive(on, text) {
+  const l = $("#live");
+  l.className = `live ${on ? "on" : "off"}`;
+  $("#live-text").textContent = text;
+}
+function connect() {
+  const es = new EventSource("/api/stream");
+  es.addEventListener("open", () => { setLive(true, "Live"); loadAll(); });
+  es.addEventListener("alert", (e) => { try { onAlert(JSON.parse(e.data)); } catch (err) { console.warn(err); } });
+  es.addEventListener("lagged", () => loadAll());
+  es.addEventListener("error", () => setLive(false, "Reconnecting…"));
+}
+
+// ?live=0 renders a static snapshot without the event stream (screenshots, exports).
+if (new URLSearchParams(location.search).get("live") === "0") {
+  const l = $("#live"); l.className = "live"; $("#live-text").textContent = "Snapshot";
+} else {
+  connect();
+}
+loadAll();
+setInterval(() => { if (!statsTimer) loadStats().catch((e) => console.warn(e)); }, 5000);
+</script>
+</body>
+</html>

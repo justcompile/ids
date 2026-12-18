@@ -1,0 +1,50 @@
+# Next steps
+
+Roughly in priority order within each section. The `[ ]` items are open; tick them as they land.
+Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
+
+## 1. Verify and harden what exists
+
+- [ ] **Run live capture as root and tune on real traffic** (S). `sudo make sensor IFACE=en0` was never run during development — only the permission-error path was exercised. Leave it running for a day and adjust thresholds (`portscan.distinct_ports`, `beacon.max_cv`, `anomaly.z_threshold`) against real false positives.
+- [ ] **Run the host agent as root on macOS and Linux** (S). Confirm `log stream` auth parsing on macOS and `/var/log/auth.log` / `/var/log/secure` on Linux, and that FIM can read `/etc/sudoers`.
+- [ ] **Put the project under git and add CI** (S). GitHub Actions running `make check` on macOS and Ubuntu (Ubuntu needs `libpcap-dev`).
+- [ ] **Fuzz the parsers** (M). `cargo-fuzz` targets for `dns::parse`, `http::parse`, `decode::decode` and the pcapng reader — they consume attacker-controlled bytes.
+- [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
+- [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets).
+
+## 2. Detection coverage
+
+- [ ] **TCP stream reassembly** (L). Today content/HTTP rules see single segments, so split payloads evade them. Reassemble per flow with a byte cap per direction and run payload rules over the stream; this is the biggest evasion gap.
+- [ ] **TLS metadata** (M). Parse ClientHello for SNI and JA4 fingerprints; add `tls: { sni, ja4 }` to the rule language. Most traffic is encrypted, so this is the best visibility per effort.
+- [ ] **Threat-intel lists** (M). Load IP/CIDR, domain and JA4 blocklists (plain text or STIX/TAXII feeds, refreshed on an interval) and match them in a dedicated detector.
+- [ ] **More protocol parsers** (M each). SSH banners (client versions/tools), SMB (lateral movement, PsExec), SMTP, ICMP payload heuristics, QUIC/HTTP3 SNI.
+- [ ] **Snort/Suricata rule import** (L). Translate the common subset (`content`, `pcre`, `flags`, `threshold`, ports/IPs) so community rule sets can be reused.
+- [ ] **Anomaly model improvements** (M). Time-of-day/day-of-week seasonality, extra metrics (DNS query volume, first-seen destinations, new listening ports), and per-host "never seen before" peer detection.
+- [ ] **Kernel-level host telemetry** (L). eBPF (`aya`) on Linux and EndpointSecurity on macOS for process exec, network connect and file events — removes the 2 s polling gap and attributes connections to processes.
+- [ ] **Real-time FIM** (M). inotify / FSEvents instead of periodic scans, keeping the scan as a periodic reconciliation.
+- [ ] **journald reader** (S). Read the systemd journal directly instead of relying on `auth.log`.
+- [ ] **MITRE ATT&CK mapping** (S). Add technique IDs (`T1046`, `T1110`, ...) to rule tags and show them in the dashboard.
+
+## 3. Operations
+
+- [ ] **Rule hot reload** (S). `Engine::replace_rules` already exists; wire it to SIGHUP and a `POST /api/rules/reload` endpoint.
+- [ ] **Persistent alert storage** (M). SQLite (or DuckDB) behind the server so history survives restarts beyond the JSON-lines tail and can be queried over longer ranges.
+- [ ] **More outputs** (S each). Syslog (RFC 5424), webhooks (Slack/Teams/PagerDuty) with severity routing, and a Prometheus `/metrics` endpoint (packets, drops, alerts by rule).
+- [ ] **Alert correlation** (M). Group related alerts into incidents — e.g. scan → brute force → successful login → new persistence from the same source — with a combined severity.
+- [ ] **Suppression list** (S). Config-driven suppressions by rule + IP/CIDR, so known-noisy sources can be silenced without disabling rules.
+- [ ] **Packaging** (M). systemd unit and launchd plist, a Dockerfile (sensor with `--net=host`), Homebrew formula, release binaries for macOS/Linux.
+- [ ] **Higher-throughput capture** (L). Shard the engine by flow hash across threads; AF_PACKET / AF_XDP on Linux for multi-gigabit links.
+
+## 4. Dashboard and API
+
+- [ ] **Authentication** (M). Login (OIDC or a static token) for the dashboard and read API; today it is read-only but unauthenticated and relies on binding to localhost.
+- [ ] **Triage workflow** (M). Acknowledge / assign / close alerts, notes, and an "unacknowledged" filter (needs persistent storage).
+- [ ] **Time range picker** (S). Last 15 m / 1 h / 24 h / 7 d instead of the fixed 60-minute timeline.
+- [ ] **Flow and host views** (M). Per-host page: alerts, top peers, anomaly baseline vs. current; searchable recent flows.
+- [ ] **Rule management UI** (M). Browse rules, see hit counts, enable/disable and test a rule against recent traffic.
+- [ ] **TLS for the server** (S). Native rustls listener option so forwarders don't need a reverse proxy for encryption in transit.
+
+## 5. Platform support
+
+- [ ] **Windows host agent** (L). Event Log (4625/4624 logons, 4688 process creation), registry Run keys as persistence paths, Npcap for capture.
+- [ ] **IPv6 coverage review** (S). Decoding and rules handle IPv6; check the behaviour detectors and synth scenarios exercise it too.

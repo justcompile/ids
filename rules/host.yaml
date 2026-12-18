@@ -1,0 +1,141 @@
+# Host signature rules, evaluated against events from the host agent.
+#
+# host:
+#   event:   process | file | auth | log
+#   match:   { field: regex, ... }    all must match
+#   exclude: { field: regex, ... }    any match suppresses the rule
+#
+# Fields:
+#   process: pid, ppid, name, exe, cmdline, user
+#   file:    path, change (created|modified|deleted|permissions), category
+#            (integrity|persistence), old_hash, new_hash, details
+#   auth:    service, outcome (success|failure), user, src_ip, line
+#   log:     source, line
+#
+# Built-in detectors already alert on every file integrity change and on
+# authentication failure bursts; these rules add context-specific detections.
+
+rules:
+  # ------------------------------------------------------------- processes
+  - id: HOST-2001
+    title: Reverse shell process
+    severity: critical
+    tags: [execution, reverse-shell]
+    host:
+      event: process
+      match: { cmdline: '(?i)(bash\s+-i\s+>&\s*/dev/tcp/|/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+|\bn(c|cat)\b.*\s-e\s|socat\s+.*exec:|python[23]?\s+-c\s+.{0,40}socket.{0,80}(subprocess|pty\.spawn)|mkfifo\s+\S+;\s*(nc|cat))' }
+
+  - id: HOST-2002
+    title: Download piped to shell
+    severity: high
+    tags: [execution, delivery]
+    host:
+      event: process
+      match: { cmdline: '(?i)\b(curl|wget|fetch)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b' }
+
+  - id: HOST-2003
+    title: Process running from a temporary directory
+    severity: medium
+    tags: [execution, defense-evasion]
+    host:
+      event: process
+      match: { exe: '^(/tmp|/var/tmp|/dev/shm|/private/tmp|/private/var/tmp)/' }
+
+  - id: HOST-2004
+    title: Netcat-style listener or relay
+    severity: high
+    tags: [c2, lateral-movement]
+    host:
+      event: process
+      match: { name: '^(nc|ncat|netcat|socat)$', cmdline: '\s-(l|e|c|lvp|lnvp|nlvp)\b|\sexec:' }
+
+  - id: HOST-2005
+    title: Credential store access
+    severity: high
+    tags: [credential-access]
+    host:
+      event: process
+      match: { cmdline: '(?i)(security\s+(dump-keychain|find-(generic|internet)-password\s.*-[wg])|cat\s+/etc/shadow|unshadow|mimikatz|lazagne|/\.aws/credentials|login\.keychain)' }
+
+  - id: HOST-2006
+    title: Base64-decoded payload executed
+    severity: high
+    tags: [execution, defense-evasion]
+    host:
+      event: process
+      match: { cmdline: '(?i)base64\s+(-d|--decode|-D)\b.*\|\s*(ba|z)?sh\b|echo\s+[A-Za-z0-9+/=]{40,}\s*\|\s*base64' }
+
+  - id: HOST-2007
+    title: Security controls disabled
+    severity: high
+    tags: [defense-evasion]
+    host:
+      event: process
+      match: { cmdline: '(?i)(spctl\s+--master-disable|csrutil\s+disable|setenforce\s+0|systemctl\s+(stop|disable|mask)\s+(auditd|apparmor|firewalld|ufw|falco|osqueryd)|ufw\s+disable|iptables\s+-F|defaults\s+write\s+.*com\.apple\.alf\s+globalstate\s+-int\s+0)' }
+
+  - id: HOST-2008
+    title: Shell history tampering
+    severity: medium
+    tags: [defense-evasion]
+    host:
+      event: process
+      match: { cmdline: '(history\s+-c|unset\s+HISTFILE|HISTFILE=/dev/null|rm\s+(-\w+\s+)*\S*\.(bash|zsh)_history|ln\s+-sf?\s+/dev/null\s+\S*_history)' }
+
+  - id: HOST-2009
+    title: Persistence installed via launchctl/crontab/systemctl
+    severity: low
+    tags: [persistence]
+    host:
+      event: process
+      match: { cmdline: '(launchctl\s+(load|bootstrap)\s|crontab\s+(-\w\s+)*[^-\s]|systemctl\s+(--user\s+)?enable\s)' }
+
+  # ------------------------------------------------------------------ files
+  - id: HOST-2020
+    title: Sudoers configuration changed
+    severity: high
+    tags: [privilege-escalation, persistence]
+    host:
+      event: file
+      match: { path: '^/etc/sudoers(\.d/.*)?$', change: '^(created|modified|permissions)$' }
+
+  - id: HOST-2021
+    title: SSH authorized_keys changed
+    severity: high
+    tags: [persistence]
+    host:
+      event: file
+      match: { path: '/\.ssh/authorized_keys2?$', change: '^(created|modified)$' }
+
+  - id: HOST-2022
+    title: Dynamic linker preload configured
+    severity: critical
+    tags: [persistence, defense-evasion]
+    host:
+      event: file
+      match: { path: '^/etc/ld\.so\.preload$', change: '^(created|modified)$' }
+
+  # --------------------------------------------------------- auth & logs
+  - id: HOST-2030
+    title: Root login over SSH
+    severity: medium
+    tags: [initial-access]
+    host:
+      event: auth
+      match: { service: '^sshd$', outcome: '^success$', user: '^root$' }
+
+  - id: HOST-2031
+    title: sshd reports possible break-in attempt
+    severity: medium
+    tags: [initial-access]
+    host:
+      event: log
+      match: { line: 'POSSIBLE BREAK-IN ATTEMPT' }
+    threshold: { count: 1, seconds: 600, track: by_rule, type: limit }
+
+  - id: HOST-2032
+    title: sudo authentication failure
+    severity: low
+    tags: [privilege-escalation]
+    host:
+      event: auth
+      match: { service: '^sudo$', outcome: '^failure$' }

@@ -1,0 +1,685 @@
+//! `ids` – a network and host intrusion detection system.
+
+mod pipeline;
+
+use anyhow::Context;
+use clap::{Parser, Subcommand};
+use crossbeam_channel::{bounded, Sender};
+use ids_core::config::Config;
+use ids_core::sink::{AlertSink, FnSink};
+use ids_core::{Alert, Severity};
+use ids_detect::{Engine, EngineSnapshot};
+use ids_net::Packet;
+use pipeline::{SinkOptions, StatsFn};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(name = "ids", version, about = "Network and host intrusion detection system", propagate_version = true)]
+struct Cli {
+    /// Configuration file (TOML). Defaults to ./ids.toml when present.
+    #[arg(short, long, global = true, env = "IDS_CONFIG")]
+    config: Option<PathBuf>,
+    /// Rule file or directory (repeatable). Overrides `general.rules`.
+    #[arg(short, long, global = true)]
+    rules: Vec<PathBuf>,
+    /// JSON-lines alert log. Overrides `general.alert_log`.
+    #[arg(long, global = true, conflicts_with = "no_alert_log")]
+    alert_log: Option<PathBuf>,
+    /// Do not write the JSON-lines alert log.
+    #[arg(long, global = true)]
+    no_alert_log: bool,
+    /// Drop alerts below this severity (info, low, medium, high, critical).
+    #[arg(long, global = true)]
+    min_severity: Option<Severity>,
+    /// More logging (-v debug, -vv trace).
+    #[arg(short, long, global = true, action = clap::ArgAction::Count)]
+    verbose: u8,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Analyse pcap/pcapng files offline.
+    Pcap {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Anomaly baseline file: loaded if it exists, saved afterwards.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Only learn the anomaly baseline; raise no anomaly alerts.
+        #[arg(long, requires = "baseline")]
+        learn: bool,
+        /// Print alerts as JSON lines on stdout instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Print only the summary.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Capture live traffic from a network interface (needs root).
+    Sensor {
+        /// Interface to capture on (default: first usable interface).
+        #[arg(short, long)]
+        interface: Option<String>,
+        /// BPF capture filter, e.g. "not port 22".
+        #[arg(long)]
+        bpf: Option<String>,
+        /// Send alerts to a central `ids serve` (e.g. http://10.0.0.5:8080).
+        #[arg(long)]
+        forward: Option<String>,
+        #[arg(long, env = "IDS_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+    },
+    /// Run the host agent (file integrity, auth logs, processes).
+    Agent {
+        #[arg(long)]
+        forward: Option<String>,
+        #[arg(long, env = "IDS_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+    },
+    /// Run the dashboard and alert collector, optionally with an in-process
+    /// sensor, host agent, or pcap replay.
+    Serve {
+        /// Address to listen on (default 127.0.0.1:8080).
+        #[arg(short, long)]
+        listen: Option<String>,
+        /// Also capture live on this interface.
+        #[arg(long, value_name = "INTERFACE")]
+        sensor: Option<String>,
+        /// Also run the host agent.
+        #[arg(long)]
+        agent: bool,
+        /// Replay pcap files through the engine (repeatable).
+        #[arg(long, value_name = "PCAP")]
+        replay: Vec<PathBuf>,
+        /// Replay speed multiplier (0 = as fast as possible).
+        #[arg(long, default_value_t = 0.0)]
+        replay_speed: f64,
+        /// Bearer token required by POST /api/ingest.
+        #[arg(long, env = "IDS_TOKEN", hide_env_values = true)]
+        token: Option<String>,
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// Do not print alerts on the console.
+        #[arg(short, long)]
+        quiet: bool,
+    },
+    /// Validate or list rules.
+    Rules {
+        #[command(subcommand)]
+        cmd: RulesCmd,
+    },
+    /// List capture interfaces.
+    Interfaces,
+    /// Write a synthetic capture with labelled attacks (for demos and testing).
+    Synth {
+        out: PathBuf,
+        /// Minutes of background traffic (attacks need at least 36).
+        #[arg(long, default_value_t = 40)]
+        minutes: u32,
+        /// Benign traffic only.
+        #[arg(long)]
+        benign: bool,
+        #[arg(long, default_value_t = 0x1D5)]
+        seed: u64,
+    },
+    /// Print the effective configuration as TOML.
+    Config,
+}
+
+#[derive(Subcommand)]
+enum RulesCmd {
+    /// Parse and compile all rules; exit non-zero on any error.
+    Check,
+    /// List loaded rules.
+    List,
+}
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn install_ctrlc(notify: Option<Arc<tokio::sync::Notify>>) -> anyhow::Result<()> {
+    ctrlc::set_handler(move || {
+        if STOP.swap(true, Ordering::SeqCst) {
+            eprintln!("\nforced exit");
+            std::process::exit(130);
+        }
+        eprintln!("\nstopping (press Ctrl-C again to force)...");
+        if let Some(n) = &notify {
+            n.notify_one();
+        }
+    })
+    .context("installing Ctrl-C handler")
+}
+
+fn main() {
+    let cli = Cli::parse();
+    let level = match cli.verbose {
+        0 => "info",
+        1 => "debug",
+        _ => "trace",
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("IDS_LOG").unwrap_or_else(|_| level.into()))
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .init();
+    if let Err(e) = run(cli) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn load_config(cli: &Cli) -> anyhow::Result<Config> {
+    let mut cfg = match &cli.config {
+        Some(p) => Config::load(p)?,
+        None if Path::new("ids.toml").exists() => {
+            tracing::info!("using ./ids.toml");
+            Config::load(Path::new("ids.toml"))?
+        }
+        None => Config::default(),
+    };
+    if !cli.rules.is_empty() {
+        cfg.general.rules = cli.rules.clone();
+    }
+    if let Some(p) = &cli.alert_log {
+        cfg.general.alert_log = Some(p.clone());
+    }
+    if cli.no_alert_log {
+        cfg.general.alert_log = None;
+    }
+    if let Some(s) = cli.min_severity {
+        cfg.general.min_severity = s;
+    }
+    Ok(cfg)
+}
+
+fn run(cli: Cli) -> anyhow::Result<()> {
+    let mut cfg = load_config(&cli)?;
+    let explicit_rules = !cli.rules.is_empty() || cli.config.is_some();
+    match cli.cmd {
+        Cmd::Pcap { files, baseline, learn, json, quiet } => {
+            if let Some(b) = baseline {
+                cfg.detect.anomaly.baseline_path = Some(b);
+            }
+            cfg.detect.anomaly.learn_only |= learn;
+            cmd_pcap(&cfg, explicit_rules, &files, json, quiet)
+        }
+        Cmd::Sensor { interface, bpf, forward, token, baseline } => {
+            apply_forward(&mut cfg, forward, token);
+            if let Some(b) = baseline {
+                cfg.detect.anomaly.baseline_path = Some(b);
+            }
+            if interface.is_some() {
+                cfg.sensor.interface = interface;
+            }
+            if bpf.is_some() {
+                cfg.sensor.bpf = bpf;
+            }
+            cmd_sensor(&cfg, explicit_rules)
+        }
+        Cmd::Agent { forward, token } => {
+            apply_forward(&mut cfg, forward, token);
+            cmd_agent(&cfg, explicit_rules)
+        }
+        Cmd::Serve { listen, sensor, agent, replay, replay_speed, token, baseline, quiet } => {
+            if let Some(l) = listen {
+                cfg.server.listen = l;
+            }
+            if token.is_some() {
+                cfg.server.token = token;
+            }
+            if let Some(b) = baseline {
+                cfg.detect.anomaly.baseline_path = Some(b);
+            }
+            cmd_serve(&cfg, explicit_rules, ServeOpts { sensor, agent, replay, replay_speed, quiet })
+        }
+        Cmd::Rules { cmd } => cmd_rules(&cfg, cmd),
+        Cmd::Interfaces => cmd_interfaces(),
+        Cmd::Synth { out, minutes, benign, seed } => {
+            let now = chrono::Utc::now().timestamp() as f64;
+            let opts = ids_net::synth::SynthOptions {
+                seed,
+                // End the capture "now" so replayed alerts look current.
+                start: now - f64::from(minutes) * 60.0 - 60.0,
+                minutes,
+                attacks: !benign,
+                ..Default::default()
+            };
+            let s = ids_net::synth::write_pcap(&out, &opts)?;
+            println!("wrote {} packets ({:.0}s) to {}", s.packets, s.duration_secs, out.display());
+            if s.scenarios.is_empty() && !benign {
+                println!("note: attack scenarios need --minutes >= 36");
+            }
+            for sc in &s.scenarios {
+                println!("  t+{:>4.1}m  {:<18} {}", sc.start_minute, sc.name, sc.description);
+            }
+            Ok(())
+        }
+        Cmd::Config => {
+            print!("{}", toml::to_string_pretty(&cfg)?);
+            Ok(())
+        }
+    }
+}
+
+fn apply_forward(cfg: &mut Config, url: Option<String>, token: Option<String>) {
+    if url.is_some() {
+        cfg.forward.url = url;
+    }
+    if token.is_some() {
+        cfg.forward.token = token;
+    }
+}
+
+// --------------------------------------------------------------------- pcap
+
+/// Alert counts for the offline summary: (by severity, by (rule id, title)).
+#[derive(Default)]
+struct Tally(BTreeMap<Severity, u64>, BTreeMap<(String, String), u64>);
+
+fn cmd_pcap(cfg: &Config, explicit_rules: bool, files: &[PathBuf], json: bool, quiet: bool) -> anyhow::Result<()> {
+    let rules = pipeline::rules(cfg, explicit_rules)?;
+    let mut engine = Engine::new(&cfg.detect, rules)?;
+
+    let counts: Arc<Mutex<Tally>> = Arc::default();
+    let c2 = counts.clone();
+    let mut extra: Vec<Arc<dyn AlertSink>> = vec![Arc::new(FnSink(move |a: &Alert| {
+        let mut c = c2.lock().unwrap();
+        *c.0.entry(a.severity).or_default() += 1;
+        *c.1.entry((a.rule_id.clone(), a.title.clone())).or_default() += 1;
+    }))];
+    if json && !quiet {
+        extra.push(Arc::new(FnSink(|a: &Alert| {
+            if let Ok(s) = serde_json::to_string(a) {
+                println!("{s}");
+            }
+        })));
+    }
+    let sinks = pipeline::sinks(cfg, SinkOptions { console: !json && !quiet, alert_log: true, role: "pcap", extra })?;
+    let d = sinks.dispatcher;
+
+    let started = Instant::now();
+    let mut out = Vec::new();
+    let (mut first, mut last) = (f64::MAX, f64::MIN);
+    for f in files {
+        let stats = ids_net::capture::read_file(f, |p| {
+            let t = p.ts_secs();
+            first = first.min(t);
+            last = last.max(t);
+            engine.process_packet(&p, &mut out);
+            for a in out.drain(..) {
+                d.dispatch(a);
+            }
+            !STOP.load(Ordering::Relaxed)
+        })?;
+        tracing::info!(
+            "{}: {} frames, {} decoded, {} skipped",
+            f.display(),
+            stats.frames,
+            stats.decoded,
+            stats.skipped
+        );
+    }
+    engine.flush(&mut out);
+    for a in out.drain(..) {
+        d.dispatch(a);
+    }
+    d.flush();
+    engine.save_baseline()?;
+    if let Some(p) = &cfg.detect.anomaly.baseline_path {
+        tracing::info!(
+            "anomaly baseline for {} hosts saved to {}",
+            engine.baseline().map_or(0, |b| b.hosts.len()),
+            p.display()
+        );
+    }
+
+    let snap = engine.snapshot();
+    let elapsed = started.elapsed().as_secs_f64();
+    let c = counts.lock().unwrap();
+    let mut e = std::io::stderr().lock();
+    use std::io::Write;
+    writeln!(e)?;
+    writeln!(e, "── summary ─────────────────────────────────────────────")?;
+    writeln!(
+        e,
+        "packets   {:>10}   ({:.1} MB, {:.0}s of traffic)",
+        snap.packets,
+        snap.bytes as f64 / 1e6,
+        if last > first { last - first } else { 0.0 }
+    )?;
+    writeln!(
+        e,
+        "flows     {:>10}   dns queries {}   http requests {}",
+        snap.flows_total, snap.dns_queries, snap.http_requests
+    )?;
+    writeln!(e, "processed in {:.2}s ({:.0} packets/s)", elapsed, snap.packets as f64 / elapsed.max(1e-9))?;
+    let total: u64 = c.0.values().sum();
+    let sev: Vec<String> = Severity::ALL.iter().rev().filter_map(|s| c.0.get(s).map(|n| format!("{s} {n}"))).collect();
+    writeln!(e, "alerts    {:>10}   {}", total, sev.join(" · "))?;
+    let mut by_rule: Vec<_> = c.1.iter().collect();
+    by_rule.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+    for ((id, title), n) in by_rule.iter().take(25) {
+        writeln!(e, "  {n:>6}  {id:<22} {title}")?;
+    }
+    if by_rule.len() > 25 {
+        writeln!(e, "  ... {} more rules", by_rule.len() - 25)?;
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ live sources
+
+fn snapshot_json(s: &EngineSnapshot, drops: &AtomicU64) -> serde_json::Value {
+    let mut v = serde_json::to_value(s).unwrap_or_default();
+    v["capture_drops"] = drops.load(Ordering::Relaxed).into();
+    v
+}
+
+/// Starts live capture on a thread. Packets are dropped (and counted) rather
+/// than blocking capture when the engine falls behind.
+#[cfg(feature = "live")]
+fn spawn_capture(
+    cfg: &Config,
+    interface: Option<String>,
+    tx: Sender<Packet>,
+    drops: Arc<AtomicU64>,
+) -> anyhow::Result<std::thread::JoinHandle<()>> {
+    use crossbeam_channel::TrySendError;
+    use ids_net::capture::live::{default_interface, LiveCapture};
+    let iface = match interface.or_else(|| cfg.sensor.interface.clone()) {
+        Some(i) => i,
+        None => default_interface()?,
+    };
+    let mut cap = LiveCapture::open(&iface, cfg.sensor.bpf.as_deref(), cfg.sensor.promiscuous, cfg.sensor.snaplen)?;
+    tracing::info!(
+        "capturing on {iface}{}",
+        cfg.sensor.bpf.as_deref().map(|b| format!(" (filter: {b})")).unwrap_or_default()
+    );
+    Ok(std::thread::Builder::new().name("ids-capture".into()).spawn(move || {
+        let result = cap.run(&STOP, |p| match tx.try_send(p) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                drops.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Disconnected(_)) => STOP.store(true, Ordering::Relaxed),
+        });
+        match result {
+            Ok(s) => tracing::info!("capture stopped: {} frames, {} kernel drops", s.frames, s.dropped),
+            Err(e) => {
+                tracing::error!("{e:#}");
+                STOP.store(true, Ordering::Relaxed);
+            }
+        }
+    })?)
+}
+
+#[cfg(not(feature = "live"))]
+fn spawn_capture(
+    _: &Config,
+    _: Option<String>,
+    _: Sender<Packet>,
+    _: Arc<AtomicU64>,
+) -> anyhow::Result<std::thread::JoinHandle<()>> {
+    anyhow::bail!("this build has no live capture support (rebuild with the `live` feature)")
+}
+
+fn status_logger(name: &'static str) -> impl Fn(&EngineSnapshot) + Send {
+    let last = Mutex::new(Instant::now());
+    move |s: &EngineSnapshot| {
+        let mut l = last.lock().unwrap();
+        if l.elapsed() >= Duration::from_secs(60) {
+            *l = Instant::now();
+            tracing::info!(
+                "{name}: {} packets, {} host events, {} active flows, {} alerts",
+                s.packets,
+                s.host_events,
+                s.flows_active,
+                s.alerts
+            );
+        }
+    }
+}
+
+fn wait_for_stop() {
+    while !STOP.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn cmd_sensor(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
+    install_ctrlc(None)?;
+    let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
+    let sinks = pipeline::sinks(cfg, SinkOptions { console: true, alert_log: true, role: "sensor", extra: vec![] })?;
+    let drops = Arc::new(AtomicU64::new(0));
+    let (tx, rx) = bounded(65_536);
+    let cap = spawn_capture(cfg, None, tx, drops.clone())?;
+    let fwd = sinks.forward.clone();
+    let log = status_logger("sensor");
+    let d2 = drops.clone();
+    let on_stats: StatsFn = Box::new(move |s| {
+        if let Some(f) = &fwd {
+            f.set_stats(snapshot_json(s, &d2));
+        }
+        log(s);
+    });
+    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, Some(rx), None, on_stats);
+    wait_for_stop();
+    let _ = cap.join();
+    let _ = eng.join();
+    if let Some(f) = sinks.forward {
+        f.shutdown();
+    }
+    let d = drops.load(Ordering::Relaxed);
+    if d > 0 {
+        tracing::warn!("{d} packets dropped because the engine could not keep up");
+    }
+    Ok(())
+}
+
+fn cmd_agent(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
+    install_ctrlc(None)?;
+    let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
+    let sinks = pipeline::sinks(cfg, SinkOptions { console: true, alert_log: true, role: "agent", extra: vec![] })?;
+    let (tx, rx) = bounded(65_536);
+    let agent = ids_host::HostAgent::start(&cfg.agent, tx)?;
+    let fwd = sinks.forward.clone();
+    let log = status_logger("agent");
+    let drops = AtomicU64::new(0);
+    let on_stats: StatsFn = Box::new(move |s| {
+        if let Some(f) = &fwd {
+            f.set_stats(snapshot_json(s, &drops));
+        }
+        log(s);
+    });
+    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, None, Some(rx), on_stats);
+    wait_for_stop();
+    agent.stop();
+    let _ = eng.join();
+    if let Some(f) = sinks.forward {
+        f.shutdown();
+    }
+    Ok(())
+}
+
+// -------------------------------------------------------------------- serve
+
+struct ServeOpts {
+    sensor: Option<String>,
+    agent: bool,
+    replay: Vec<PathBuf>,
+    replay_speed: f64,
+    quiet: bool,
+}
+
+fn spawn_replay(files: Vec<PathBuf>, speed: f64, tx: Sender<Packet>) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("ids-replay".into())
+        .spawn(move || {
+            let wall = Instant::now();
+            let mut first: Option<f64> = None;
+            for f in &files {
+                let res = ids_net::capture::read_file(f, |p| {
+                    if speed > 0.0 {
+                        let t = p.ts_secs();
+                        let t0 = *first.get_or_insert(t);
+                        let due = Duration::from_secs_f64(((t - t0) / speed).max(0.0));
+                        while wall.elapsed() < due {
+                            if STOP.load(Ordering::Relaxed) {
+                                return false;
+                            }
+                            std::thread::sleep((due - wall.elapsed()).min(Duration::from_millis(100)));
+                        }
+                    }
+                    tx.send(p).is_ok() && !STOP.load(Ordering::Relaxed)
+                });
+                match res {
+                    Ok(s) => tracing::info!("replayed {}: {} packets", f.display(), s.decoded),
+                    Err(e) => tracing::error!("replay {}: {e:#}", f.display()),
+                }
+            }
+        })
+        .expect("spawn replay thread")
+}
+
+fn cmd_serve(cfg: &Config, explicit_rules: bool, opts: ServeOpts) -> anyhow::Result<()> {
+    let notify = Arc::new(tokio::sync::Notify::new());
+    install_ctrlc(Some(notify.clone()))?;
+    let state = ids_server::ServerState::new(cfg.server.max_alerts, cfg.server.token.clone());
+    if let Some(p) = cfg.general.alert_log.as_ref().filter(|p| p.exists()) {
+        let n = state.load_history(p)?;
+        tracing::info!("loaded {n} historical alerts from {}", p.display());
+    }
+    if cfg.server.token.is_none()
+        && !cfg.server.listen.starts_with("127.")
+        && !cfg.server.listen.starts_with("localhost")
+    {
+        tracing::warn!(
+            "listening on {} without an ingest token: anyone who can reach it can submit alerts",
+            cfg.server.listen
+        );
+    }
+
+    let mut roles = Vec::new();
+    if opts.sensor.is_some() || !opts.replay.is_empty() {
+        roles.push("sensor");
+    }
+    if opts.agent {
+        roles.push("agent");
+    }
+    let role: &'static str = match roles.as_slice() {
+        ["sensor", "agent"] => "sensor+agent",
+        ["agent"] => "agent",
+        _ => "sensor",
+    };
+
+    let mut threads = Vec::new();
+    let mut engine_handle = None;
+    let mut host_agent = None;
+    if !roles.is_empty() {
+        let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
+        tracing::info!("detectors: {}", engine.active_detectors().join(", "));
+        let server_sink: Arc<dyn AlertSink> = Arc::new(ids_server::ServerSink(state.clone()));
+        let sinks = pipeline::sinks(
+            cfg,
+            SinkOptions { console: !opts.quiet, alert_log: true, role, extra: vec![server_sink] },
+        )?;
+        let drops = Arc::new(AtomicU64::new(0));
+
+        let pkt_rx = if opts.sensor.is_some() || !opts.replay.is_empty() {
+            let (tx, rx) = bounded(65_536);
+            if opts.sensor.is_some() {
+                threads.push(spawn_capture(cfg, opts.sensor.clone(), tx.clone(), drops.clone())?);
+            }
+            if !opts.replay.is_empty() {
+                threads.push(spawn_replay(opts.replay.clone(), opts.replay_speed, tx));
+            }
+            Some(rx)
+        } else {
+            None
+        };
+        let host_rx = if opts.agent {
+            let (tx, rx) = bounded(65_536);
+            host_agent = Some(ids_host::HostAgent::start(&cfg.agent, tx)?);
+            Some(rx)
+        } else {
+            None
+        };
+
+        let name = cfg.sensor_name();
+        let st = state.clone();
+        st.touch_sensor(&name, role, None, true);
+        let on_stats: StatsFn = Box::new(move |s| st.touch_sensor(&name, role, Some(snapshot_json(s, &drops)), true));
+        engine_handle = Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, on_stats));
+    } else {
+        tracing::info!("collector only: waiting for remote sensors and agents on /api/ingest");
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let n = notify.clone();
+    let res = rt.block_on(ids_server::serve(state, &cfg.server.listen, async move { n.notified().await }));
+    STOP.store(true, Ordering::Relaxed);
+    if let Some(a) = host_agent {
+        a.stop();
+    }
+    for t in threads {
+        let _ = t.join();
+    }
+    if let Some(h) = engine_handle {
+        let _ = h.join();
+    }
+    res
+}
+
+// -------------------------------------------------------------------- misc
+
+fn cmd_rules(cfg: &Config, cmd: RulesCmd) -> anyhow::Result<()> {
+    let set = ids_detect::load_rules(&cfg.general.rules, &cfg.detect.vars)?;
+    match cmd {
+        RulesCmd::Check => {
+            println!(
+                "OK: {} network and {} host rules ({} disabled) in {} files",
+                set.net.len(),
+                set.host.len(),
+                set.disabled,
+                set.sources.len()
+            );
+        }
+        RulesCmd::List => {
+            println!("{:<14} {:<9} {:<8} TITLE", "ID", "SEVERITY", "TYPE");
+            for r in &set.net {
+                println!("{:<14} {:<9} {:<8} {}", r.meta.id, r.meta.severity.as_str(), "network", r.meta.title);
+            }
+            for r in &set.host {
+                println!("{:<14} {:<9} {:<8} {}", r.meta.id, r.meta.severity.as_str(), "host", r.meta.title);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "live")]
+fn cmd_interfaces() -> anyhow::Result<()> {
+    for i in ids_net::capture::live::list_interfaces()? {
+        let flags = [(i.up, "up"), (i.loopback, "loopback")]
+            .iter()
+            .filter(|(b, _)| *b)
+            .map(|(_, s)| *s)
+            .collect::<Vec<_>>()
+            .join(",");
+        println!("{:<12} {:<14} {}", i.name, flags, i.addresses.join(" "));
+    }
+    Ok(())
+}
+
+#[cfg(not(feature = "live"))]
+fn cmd_interfaces() -> anyhow::Result<()> {
+    anyhow::bail!("this build has no live capture support (rebuild with the `live` feature)")
+}

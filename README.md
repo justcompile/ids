@@ -1,0 +1,258 @@
+# ids — network and host intrusion detection
+
+`ids` is an intrusion detection system written in Rust. A single binary can act as:
+
+- a **network sensor** that captures live traffic (libpcap) or reads pcap/pcapng files
+- a **host agent** that monitors file integrity, authentication logs and new processes
+- a **collector with a web dashboard** that receives alerts from any number of sensors and agents
+
+Three detection methods run over the same event stream:
+
+| Method | What it catches |
+|---|---|
+| **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP and DNS fields, or host event fields. 42 rules ship in `rules/`. |
+| **Behaviour** | Port scans and host sweeps, SYN floods, brute force, DNS tunnelling, C2 beaconing, authentication failure bursts ("success after failures"), file integrity and persistence changes. |
+| **Anomaly** | Per-host EWMA baselines of outbound bytes, packets, connections and fan-out; flags large z-score deviations. The baseline can be learned from a capture and saved. |
+
+Alerts are EVE-style JSON lines, so you can ship them to Loki, Elastic, Splunk or any SIEM, and they stream live to the dashboard.
+
+![dashboard](docs/dashboard.png)
+
+## Quick start
+
+```sh
+cargo build --release
+alias ids=./target/release/ids
+
+# 1. Generate a 40-minute synthetic capture containing eight labelled attacks
+ids synth demo.pcap
+
+# 2. Analyse it offline
+ids pcap demo.pcap
+
+# 3. Or replay it into the dashboard: http://127.0.0.1:8080
+ids serve --replay demo.pcap
+```
+
+`ids pcap demo.pcap` detects every scenario in the synthetic capture:
+
+```
+alerts            24   critical 2 · high 10 · medium 12
+       1  BHV-BEACON             Periodic beaconing (possible C2)
+       1  BHV-PORTSCAN           Port scan detected
+       1  BHV-BRUTEFORCE         Possible SSH brute force
+       1  BHV-DNS-TUNNEL         DNS tunnelling: many unique subdomains
+       1  BHV-SYNFLOOD           SYN flood detected
+       1  ANOM-BYTES-OUT         Anomalous outbound volume
+       1  NET-1014               Log4Shell JNDI lookup (CVE-2021-44228)
+       1  NET-1050               Reverse shell command in traffic
+       ...
+```
+
+Two hours of benign-only traffic (`ids synth benign.pcap --benign --minutes 120`) produces zero alerts.
+
+## Running it for real
+
+### Network sensor
+
+Live capture needs root, or read access to `/dev/bpf*` on macOS.
+
+```sh
+ids interfaces                                # list capture interfaces
+sudo ids sensor -i en0                        # alerts to console + alerts.jsonl
+sudo ids sensor -i eth0 --bpf "not port 22"   # with a capture filter
+```
+
+### Host agent
+
+```sh
+sudo ids agent    # root lets it read /etc/sudoers, /var/log/auth.log, all processes
+```
+
+The agent watches the following:
+
+- **File integrity:** SHA-256, mode and ownership of `/etc/passwd`, `/etc/sudoers`, `~/.ssh`, and similar files. On its first run it records a silent baseline.
+- **Persistence locations:** LaunchAgents and LaunchDaemons on macOS; cron, systemd units and `rc.local` on Linux.
+- **Authentication logs:** `/var/log/auth.log` and `/var/log/secure` on Linux. On macOS it reads `log stream` for sshd, sudo, su and Screen Sharing.
+- **New processes:** command lines are checked against host rules such as reverse shells, download-and-execute, and disabling security controls.
+
+### All in one process
+
+```sh
+sudo ids serve --sensor en0 --agent
+```
+
+### Distributed
+
+Run one collector, and point any number of sensors and agents at it:
+
+```sh
+# collector (dashboard + ingest API)
+ids serve --listen 0.0.0.0:8080 --token "$IDS_TOKEN"
+
+# on each network tap / host
+sudo IDS_TOKEN=... ids sensor -i eth0 --forward http://collector:8080
+sudo IDS_TOKEN=... ids agent --forward http://collector:8080
+```
+
+Forwarders send alerts in batches and a heartbeat with engine statistics every 10 s. While the collector is unreachable they buffer up to 10,000 alerts and retry with back-off. `https://` URLs work as well.
+
+## Rules
+
+Rules are YAML files with one rule per list item. A rule has either a `network:` section or a `host:` section.
+
+```yaml
+- id: NET-1010
+  title: SQL injection attempt
+  severity: high                 # info | low | medium | high | critical
+  tags: [web, sqli]
+  network:
+    proto: tcp
+    dst_ip: $HOME_NET            # any | CIDR | !CIDR | $VAR | lists
+    http:
+      uri: '(?i)union(\s|%20|\+)+select'
+
+- id: NET-1001
+  title: TCP NULL scan
+  severity: medium
+  network: { proto: tcp, flags: "0" }
+  threshold: { count: 1, seconds: 60, track: by_src, type: limit }
+
+- id: HOST-2001
+  title: Reverse shell process
+  severity: critical
+  host:
+    event: process               # process | file | auth | log
+    match: { cmdline: 'bash\s+-i\s+>&\s*/dev/tcp/' }
+    exclude: { user: '^backup$' }
+```
+
+The network match keys are:
+
+- `proto`, `src_ip`, `dst_ip`, `src_port`, `dst_port`, `port`
+- `flags` (Snort-style: `S`, `SA`, `S+`, `FR*`, `0`)
+- `content`, with `|0d 0a|` for hex bytes, plus `nocase`
+- `regex`, `min_payload`, `max_payload`
+- `http`: `method`, `uri`, `host`, `user_agent`, `header`
+- `dns`: `query`, `qtype`
+
+The full reference is at the top of [`rules/network.yaml`](rules/network.yaml) and [`rules/host.yaml`](rules/host.yaml).
+
+```sh
+ids rules check                  # compile everything, exit non-zero on error
+ids rules list
+ids --rules my-rules/ pcap x.pcap
+```
+
+Errors name the file, the rule and the problem. For example: `rules/x.yaml: rule NET-9: 'flags' requires proto: tcp`.
+
+## Anomaly baselines
+
+By default each host is profiled live, and alerts start after a warm-up of 15 one-minute buckets. To skip the warm-up, train a baseline on known-good traffic and reuse it:
+
+```sh
+ids pcap normal-week.pcap --learn --baseline baseline.json
+sudo ids sensor -i eth0 --baseline baseline.json   # updated and re-saved every 5 minutes
+```
+
+## Configuration
+
+Every setting has a default, so no configuration file is required. `./ids.toml` is picked up automatically if present; otherwise pass `--config`.
+
+- [`config/ids.example.toml`](config/ids.example.toml) documents every key.
+- `ids config` prints the effective configuration.
+- The most useful knobs are `[detect.vars] HOME_NET`, the per-detector thresholds, `general.min_severity`, and the agent's watched paths.
+
+## Alert format
+
+```json
+{
+  "id": "1dfb5bdb-4734-4577-9a08-e84e79825746",
+  "timestamp": "2026-12-17T23:26:21.038759Z",
+  "event_type": "alert",
+  "sensor": "edge-1",
+  "source": "network",
+  "kind": "signature",
+  "severity": "high",
+  "rule_id": "NET-1010",
+  "title": "SQL injection attempt",
+  "src_ip": "203.0.113.77", "src_port": 37069,
+  "dst_ip": "10.0.0.10", "dst_port": 80,
+  "proto": "tcp",
+  "tags": ["web", "sqli", "initial-access"],
+  "details": {
+    "http": { "method": "GET", "uri": "/products.php?id=1%20UNION%20SELECT%20username,password%20FROM%20users--",
+              "host": "10.0.0.10", "user_agent": "sqlmap/1.7.2#stable (https://sqlmap.org)" },
+    "payload_len": 160,
+    "tcp_flags": "PA"
+  }
+}
+```
+
+## HTTP API
+
+| Endpoint | |
+|---|---|
+| `GET /` | Dashboard (`?theme=light\|dark`, `?live=0` for a static snapshot) |
+| `GET /api/alerts?limit=&severity=&source=&kind=&sensor=&q=` | Newest alerts first; `severity` is a minimum |
+| `GET /api/alerts/{id}` | One alert |
+| `GET /api/stats?…same filters…` | Counts, 60-minute timeline, top rules and sources, sensors |
+| `GET /api/stream` | Server-Sent Events: `alert` events, plus `lagged` if the client fell behind |
+| `POST /api/ingest` | Body `{sensor, role, alerts: [...], stats}`; `Authorization: Bearer <token>` when a token is configured |
+| `GET /healthz` | Liveness check |
+
+## Architecture
+
+```
+            ┌──────────── ids-net ────────────┐      ┌──────── ids-host ────────┐
+ libpcap ──►│ decode → DNS/HTTP parse → flows │      │ FIM · log tail · procs   │
+ pcap    ──►│                                 │      │                          │
+            └───────────────┬─────────────────┘      └────────────┬─────────────┘
+                     Packet │                          HostEvent  │
+                            ▼                                     ▼
+                     ┌────────────────── ids-detect: Engine ─────────────┐
+                     │ signatures · behaviour detectors · anomaly EWMA   │
+                     └──────────────────────────┬────────────────────────┘
+                                          Alert │
+                   ┌────────────────┬──────────┴───────┬──────────────────┐
+                   ▼                ▼                  ▼                  ▼
+                console      alerts.jsonl     HTTP forwarder ──►  ids-server (axum)
+                                                                  REST · SSE · dashboard
+```
+
+| Crate | Purpose |
+|---|---|
+| `ids-core` | Alert and host-event types, configuration, sinks (console, JSON-lines, HTTP forwarder) |
+| `ids-net` | Frame decoding (Ethernet, raw IP, BSD loopback, Linux SLL/SLL2, VLAN, IPv4/IPv6), DNS and HTTP parsers, flow table, pcap/pcapng reader, live capture (`live` feature), traffic synthesiser |
+| `ids-detect` | Rule compiler and matcher, thresholds, behaviour detectors, anomaly detector, engine |
+| `ids-host` | File integrity scanner, rotation-aware log tailer, auth-line parser, process monitor, agent |
+| `ids-server` | In-memory alert store, filtered stats, SSE, ingest API, embedded dashboard |
+| `ids-cli` | The `ids` binary |
+
+The engine is single-threaded and uses packet timestamps rather than wall-clock time, so replaying a pcap behaves exactly like live traffic. The pcap reader runs at about 600k packets/s on a laptop. In live mode, capture runs on its own thread; if the engine falls behind, packets are dropped rather than stalling capture, and the dropped packets are counted and reported.
+
+## Limitations
+
+- **No TCP stream reassembly.** Content and HTTP matching inspect individual segments, so a pattern split across two segments is missed.
+- **No TLS decryption.** For encrypted traffic, detection relies on metadata: flows, DNS, beaconing and anomalies.
+- **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
+- **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
+
+## Development
+
+```sh
+make help          # list targets
+make check         # fmt check + clippy (with and without libpcap) + tests + rules check
+make demo          # build, generate demo.pcap, analyse it
+make serve-demo    # dashboard with the demo replayed
+make sensor IFACE=en0   # live capture (sudo)
+```
+
+Planned work is tracked in [TODO.md](TODO.md).
+
+The end-to-end test (`crates/ids-detect/tests/end_to_end.rs`) checks two things:
+
+- every synthetic attack scenario is detected by the shipped rules and detectors
+- 90 minutes of benign traffic raises nothing
+
+If you change a rule or a threshold, run it.

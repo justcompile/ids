@@ -1,0 +1,393 @@
+use chrono::{DateTime, Duration, Utc};
+use ids_core::sink::AlertSink;
+use ids_core::{Alert, AlertSource, DetectionKind, Severity};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader};
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+use tokio::sync::broadcast;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SensorInfo {
+    pub name: String,
+    pub role: String,
+    pub last_seen: DateTime<Utc>,
+    pub alerts: u64,
+    /// Runs inside this server process.
+    pub local: bool,
+    pub stats: Option<serde_json::Value>,
+}
+
+/// Query filters shared by `/api/alerts` and `/api/stats`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AlertFilter {
+    /// Minimum severity.
+    pub severity: Option<Severity>,
+    pub source: Option<AlertSource>,
+    pub kind: Option<DetectionKind>,
+    pub sensor: Option<String>,
+    /// Case-insensitive substring over rule id, title, description and IPs.
+    pub q: Option<String>,
+}
+
+impl AlertFilter {
+    pub fn matches(&self, a: &Alert) -> bool {
+        if self.severity.is_some_and(|s| a.severity < s) {
+            return false;
+        }
+        if self.source.is_some_and(|s| a.source != s) {
+            return false;
+        }
+        if self.kind.is_some_and(|k| a.kind != k) {
+            return false;
+        }
+        if let Some(s) = self.sensor.as_deref().filter(|s| !s.is_empty()) {
+            if a.sensor != s {
+                return false;
+            }
+        }
+        if let Some(q) = self.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            let q = q.to_lowercase();
+            let hit = a.rule_id.to_lowercase().contains(&q)
+                || a.title.to_lowercase().contains(&q)
+                || a.description.as_deref().is_some_and(|d| d.to_lowercase().contains(&q))
+                || a.src_ip.is_some_and(|ip| ip.to_string().contains(&q))
+                || a.dst_ip.is_some_and(|ip| ip.to_string().contains(&q))
+                || a.tags.iter().any(|t| t.to_lowercase().contains(&q));
+            if !hit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+pub struct ServerState {
+    alerts: RwLock<VecDeque<Arc<Alert>>>,
+    max_alerts: usize,
+    tx: broadcast::Sender<Arc<Alert>>,
+    sensors: RwLock<HashMap<String, SensorInfo>>,
+    received: Mutex<u64>,
+    pub token: Option<String>,
+    started: Instant,
+    pub started_at: DateTime<Utc>,
+}
+
+/// Sensors not heard from for this long are shown as offline.
+pub const SENSOR_TIMEOUT_SECS: i64 = 60;
+
+impl ServerState {
+    pub fn new(max_alerts: usize, token: Option<String>) -> Arc<Self> {
+        let (tx, _) = broadcast::channel(4096);
+        Arc::new(ServerState {
+            alerts: RwLock::new(VecDeque::with_capacity(max_alerts.min(100_000))),
+            max_alerts: max_alerts.max(1),
+            tx,
+            sensors: RwLock::new(HashMap::new()),
+            received: Mutex::new(0),
+            token: token.filter(|t| !t.is_empty()),
+            started: Instant::now(),
+            started_at: Utc::now(),
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Alert>> {
+        self.tx.subscribe()
+    }
+
+    /// Number of live stream subscribers.
+    pub fn tx_receivers(&self) -> usize {
+        self.tx.receiver_count()
+    }
+
+    pub fn record(&self, alert: Alert) {
+        let alert = Arc::new(alert);
+        {
+            let mut q = self.alerts.write().unwrap();
+            if q.len() >= self.max_alerts {
+                q.pop_front();
+            }
+            q.push_back(alert.clone());
+        }
+        *self.received.lock().unwrap() += 1;
+        if !alert.sensor.is_empty() {
+            let mut s = self.sensors.write().unwrap();
+            if let Some(info) = s.get_mut(&alert.sensor) {
+                info.alerts += 1;
+            }
+        }
+        let _ = self.tx.send(alert);
+    }
+
+    /// Registers or refreshes a sensor (heartbeat).
+    pub fn touch_sensor(&self, name: &str, role: &str, stats: Option<serde_json::Value>, local: bool) {
+        let mut s = self.sensors.write().unwrap();
+        let info = s.entry(name.to_string()).or_insert_with(|| SensorInfo {
+            name: name.to_string(),
+            role: role.to_string(),
+            last_seen: Utc::now(),
+            alerts: 0,
+            local,
+            stats: None,
+        });
+        info.last_seen = Utc::now();
+        info.role = role.to_string();
+        info.local = local;
+        if stats.is_some() {
+            info.stats = stats;
+        }
+    }
+
+    pub fn sensors(&self) -> Vec<SensorInfo> {
+        let mut v: Vec<_> = self.sensors.read().unwrap().values().cloned().collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    pub fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    pub fn total_received(&self) -> u64 {
+        *self.received.lock().unwrap()
+    }
+
+    /// Newest first.
+    pub fn query(&self, filter: &AlertFilter, limit: usize) -> (Vec<Arc<Alert>>, usize) {
+        let q = self.alerts.read().unwrap();
+        let mut matched = 0usize;
+        let mut out = Vec::with_capacity(limit.min(1000));
+        for a in q.iter().rev() {
+            if filter.matches(a) {
+                matched += 1;
+                if out.len() < limit {
+                    out.push(a.clone());
+                }
+            }
+        }
+        (out, matched)
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<Alert>> {
+        self.alerts.read().unwrap().iter().rev().find(|a| a.id == id).cloned()
+    }
+
+    /// Loads the tail of a JSON-lines alert log so the dashboard has history
+    /// after a restart. Does not re-broadcast.
+    pub fn load_history(&self, path: &Path) -> anyhow::Result<usize> {
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let mut buf: VecDeque<Arc<Alert>> = VecDeque::new();
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if let Ok(a) = serde_json::from_str::<Alert>(&line) {
+                if buf.len() >= self.max_alerts {
+                    buf.pop_front();
+                }
+                buf.push_back(Arc::new(a));
+            }
+        }
+        let n = buf.len();
+        let mut q = self.alerts.write().unwrap();
+        buf.extend(q.drain(..));
+        while buf.len() > self.max_alerts {
+            buf.pop_front();
+        }
+        *q = buf;
+        Ok(n)
+    }
+
+    pub fn stats(&self, filter: &AlertFilter) -> serde_json::Value {
+        let q = self.alerts.read().unwrap();
+        let now = Utc::now();
+        let mut by_severity: BTreeMap<&str, u64> = Severity::ALL.iter().map(|s| (s.as_str(), 0)).collect();
+        let mut by_kind: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut by_source: BTreeMap<&str, u64> = BTreeMap::new();
+        let mut rules: HashMap<&str, (u64, &str, Severity)> = HashMap::new();
+        let mut srcs: HashMap<IpAddr, u64> = HashMap::new();
+        let mut matched = 0u64;
+        let mut latest: Option<DateTime<Utc>> = None;
+        for a in q.iter().filter(|a| filter.matches(a)) {
+            matched += 1;
+            *by_severity.entry(a.severity.as_str()).or_default() += 1;
+            *by_kind.entry(a.kind.as_str()).or_default() += 1;
+            *by_source.entry(a.source.as_str()).or_default() += 1;
+            let r = rules.entry(&a.rule_id).or_insert((0, &a.title, a.severity));
+            r.0 += 1;
+            r.2 = r.2.max(a.severity);
+            if let Some(ip) = a.src_ip {
+                *srcs.entry(ip).or_default() += 1;
+            }
+            latest = Some(latest.map_or(a.timestamp, |l| l.max(a.timestamp)));
+        }
+        let mut top_rules: Vec<_> = rules.into_iter().collect();
+        top_rules.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then(a.0.cmp(b.0)));
+        let top_rules: Vec<_> = top_rules
+            .into_iter()
+            .take(10)
+            .map(|(id, (n, title, sev))| serde_json::json!({ "rule_id": id, "title": title, "count": n, "severity": sev }))
+            .collect();
+        let mut top_sources: Vec<_> = srcs.into_iter().collect();
+        top_sources.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let top_sources: Vec<_> =
+            top_sources.into_iter().take(10).map(|(ip, n)| serde_json::json!({ "ip": ip, "count": n })).collect();
+
+        // Timeline: 60 one-minute buckets ending now, or ending at the newest
+        // alert when everything is older than an hour (e.g. a replayed capture).
+        let bucket = Duration::minutes(1);
+        let end = match latest {
+            Some(l) if now - l > Duration::hours(1) => l,
+            _ => now,
+        };
+        let end = end + bucket
+            - Duration::seconds(end.timestamp() % 60)
+            - Duration::nanoseconds(end.timestamp_subsec_nanos() as i64);
+        let start = end - bucket * 60;
+        let mut buckets = vec![[0u64; 5]; 60];
+        for a in q.iter().filter(|a| filter.matches(a)) {
+            if a.timestamp >= start && a.timestamp < end {
+                let i = ((a.timestamp - start).num_seconds() / 60) as usize;
+                buckets[i.min(59)][a.severity as usize] += 1;
+            }
+        }
+        let timeline: Vec<_> = buckets
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let mut o = serde_json::json!({ "t": (start + bucket * i as i32).to_rfc3339() });
+                for s in Severity::ALL {
+                    o[s.as_str()] = b[s as usize].into();
+                }
+                o
+            })
+            .collect();
+
+        let sensors = self.sensors();
+        let online = sensors.iter().filter(|s| (now - s.last_seen).num_seconds() <= SENSOR_TIMEOUT_SECS).count();
+        let sum = |k: &str| -> u64 { sensors.iter().filter_map(|s| s.stats.as_ref()?.get(k)?.as_u64()).sum() };
+        serde_json::json!({
+            "uptime_secs": self.uptime_secs(),
+            "started_at": self.started_at,
+            "now": now,
+            "total_received": self.total_received(),
+            "stored": q.len(),
+            "matched": matched,
+            "by_severity": by_severity,
+            "by_kind": by_kind,
+            "by_source": by_source,
+            "top_rules": top_rules,
+            "top_sources": top_sources,
+            "timeline": { "start": start, "end": end, "bucket_secs": 60, "buckets": timeline },
+            "sensors": sensors,
+            "sensors_online": online,
+            "totals": {
+                "packets": sum("packets"),
+                "bytes": sum("bytes"),
+                "host_events": sum("host_events"),
+                "flows_total": sum("flows_total"),
+            },
+        })
+    }
+}
+
+/// Alert sink that records into the server state (used when sensors and the
+/// server run in the same process).
+pub struct ServerSink(pub Arc<ServerState>);
+
+impl AlertSink for ServerSink {
+    fn emit(&self, alert: &Alert) -> anyhow::Result<()> {
+        self.0.record(alert.clone());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alert(sev: Severity, src: &str, rule: &str) -> Alert {
+        let mut a = Alert::new(AlertSource::Network, DetectionKind::Behavior, sev, rule, format!("title {rule}"))
+            .src(src.parse().unwrap(), None);
+        a.sensor = "s1".into();
+        a
+    }
+
+    #[test]
+    fn ring_buffer_and_query() {
+        let st = ServerState::new(3, None);
+        for i in 0..5 {
+            st.record(alert(Severity::Low, &format!("10.0.0.{i}"), "R"));
+        }
+        let (all, n) = st.query(&AlertFilter::default(), 10);
+        assert_eq!(n, 3);
+        assert_eq!(all[0].src_ip.unwrap().to_string(), "10.0.0.4", "newest first");
+        assert_eq!(st.total_received(), 5);
+    }
+
+    #[test]
+    fn filters() {
+        let st = ServerState::new(100, None);
+        st.record(alert(Severity::Low, "10.0.0.1", "A"));
+        st.record(alert(Severity::High, "10.0.0.2", "B"));
+        let f = AlertFilter { severity: Some(Severity::Medium), ..Default::default() };
+        assert_eq!(st.query(&f, 10).1, 1);
+        let f = AlertFilter { q: Some("10.0.0.1".into()), ..Default::default() };
+        assert_eq!(st.query(&f, 10).0[0].rule_id, "A");
+        let f = AlertFilter { source: Some(AlertSource::Host), ..Default::default() };
+        assert_eq!(st.query(&f, 10).1, 0);
+    }
+
+    #[test]
+    fn stats_shape() {
+        let st = ServerState::new(100, None);
+        st.touch_sensor("s1", "sensor", Some(serde_json::json!({ "packets": 42 })), true);
+        for _ in 0..3 {
+            st.record(alert(Severity::High, "1.2.3.4", "R1"));
+        }
+        st.record(alert(Severity::Low, "5.6.7.8", "R2"));
+        let s = st.stats(&AlertFilter::default());
+        assert_eq!(s["matched"], 4);
+        assert_eq!(s["by_severity"]["high"], 3);
+        assert_eq!(s["top_rules"][0]["rule_id"], "R1");
+        assert_eq!(s["top_sources"][0]["ip"], "1.2.3.4");
+        assert_eq!(s["timeline"]["buckets"].as_array().unwrap().len(), 60);
+        let last = &s["timeline"]["buckets"][59];
+        assert_eq!(last["high"], 3);
+        assert_eq!(s["sensors_online"], 1);
+        assert_eq!(s["totals"]["packets"], 42);
+        assert_eq!(st.sensors()[0].alerts, 4);
+    }
+
+    #[test]
+    fn timeline_anchors_to_old_alerts() {
+        let st = ServerState::new(100, None);
+        let old = Utc::now() - Duration::days(30);
+        st.record(alert(Severity::Medium, "1.1.1.1", "R").at(old));
+        let s = st.stats(&AlertFilter::default());
+        let total: u64 =
+            s["timeline"]["buckets"].as_array().unwrap().iter().map(|b| b["medium"].as_u64().unwrap()).sum();
+        assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn history_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alerts.jsonl");
+        let mut text = String::new();
+        for i in 0..5 {
+            text.push_str(&serde_json::to_string(&alert(Severity::Low, &format!("10.0.0.{i}"), "H")).unwrap());
+            text.push('\n');
+        }
+        text.push_str("not json\n");
+        std::fs::write(&path, text).unwrap();
+        let st = ServerState::new(3, None);
+        assert_eq!(st.load_history(&path).unwrap(), 3);
+        assert_eq!(st.load_history(&dir.path().join("missing")).unwrap(), 0);
+    }
+}
