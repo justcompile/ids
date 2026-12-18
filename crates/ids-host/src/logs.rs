@@ -212,6 +212,11 @@ impl FileTail {
 
 /// Runs a shell command and streams its stdout lines to `tx` (restarting it
 /// with back-off if it exits) until `stop` is set.
+///
+/// Reading happens on a helper thread so that stopping never waits for the
+/// command's next line: commands like `log stream` can stay silent for hours.
+/// On stop the command's whole process group is terminated, which also ends
+/// grandchildren started through `sh -c` that would keep the pipe open.
 pub fn spawn_command_source(
     cmd: String,
     tx: Sender<(String, String)>,
@@ -222,8 +227,16 @@ pub fn spawn_command_source(
         .spawn(move || {
             let mut backoff = 5u64;
             while !stop.load(Ordering::Relaxed) {
-                let child = Command::new("sh").arg("-c").arg(&cmd).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
-                let mut child = match child {
+                let mut command = Command::new("sh");
+                command.arg("-c").arg(&cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    // Own process group, so the command (and anything it
+                    // spawns) can be signalled together.
+                    command.process_group(0);
+                }
+                let mut child = match command.spawn() {
                     Ok(c) => c,
                     Err(e) => {
                         tracing::warn!("log command failed to start ({cmd}): {e}");
@@ -235,19 +248,30 @@ pub fn spawn_command_source(
                 tracing::info!("following command output: {cmd}");
                 let stdout = child.stdout.take().expect("piped stdout");
                 let started = std::time::Instant::now();
-                for line in BufReader::new(stdout).lines() {
-                    if stop.load(Ordering::Relaxed) {
+                let (reader_tx, source) = (tx.clone(), cmd.clone());
+                let reader = std::thread::Builder::new()
+                    .name("ids-logcmd-read".into())
+                    .spawn(move || {
+                        for line in BufReader::new(stdout).lines() {
+                            let Ok(line) = line else { break };
+                            if reader_tx.send((source.clone(), line)).is_err() {
+                                return false; // receiver gone
+                            }
+                        }
+                        true
+                    })
+                    .expect("spawn log reader thread");
+
+                // Wait for the command to exit, the reader to finish, or a stop request.
+                while !stop.load(Ordering::Relaxed) && !reader.is_finished() {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
                         break;
                     }
-                    let Ok(line) = line else { break };
-                    if tx.send((cmd.clone(), line)).is_err() {
-                        let _ = child.kill();
-                        return;
-                    }
+                    std::thread::sleep(Duration::from_millis(100));
                 }
-                let _ = child.kill();
-                let _ = child.wait();
-                if stop.load(Ordering::Relaxed) {
+                terminate(&mut child);
+                let receiver_alive = reader.join().unwrap_or(false);
+                if stop.load(Ordering::Relaxed) || !receiver_alive {
                     return;
                 }
                 if started.elapsed() > Duration::from_secs(60) {
@@ -259,6 +283,39 @@ pub fn spawn_command_source(
             }
         })
         .expect("spawn log command thread")
+}
+
+/// Stops a command started by [`spawn_command_source`] and reaps it.
+fn terminate(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        #[cfg(unix)]
+        signal_group(child.id(), libc::SIGKILL); // stray grandchildren may still hold the pipe
+        return;
+    }
+    #[cfg(unix)]
+    {
+        signal_group(child.id(), libc::SIGTERM);
+        for _ in 0..20 {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                signal_group(child.id(), libc::SIGKILL);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        signal_group(child.id(), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, sig: libc::c_int) {
+    // The child leads its own process group (process_group(0)), so -pid
+    // addresses the group. Errors (group already gone) are expected and ignored.
+    // SAFETY: kill(2) has no memory-safety preconditions.
+    unsafe {
+        libc::kill(-(pid as libc::pid_t), sig);
+    }
 }
 
 fn sleep_until(stop: &AtomicBool, secs: u64) {
@@ -369,5 +426,19 @@ mod tests {
         assert_eq!((a.1.as_str(), b.1.as_str()), ("x", "y"));
         stop.store(true, Ordering::Relaxed);
         h.join().unwrap();
+    }
+
+    #[test]
+    fn command_source_stops_promptly_while_command_is_silent() {
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        // A pipeline keeps sh alive with a grandchild holding stdout open, the
+        // case that used to block shutdown until the next line arrived.
+        let h = spawn_command_source("sleep 30 | cat".into(), tx, stop.clone());
+        std::thread::sleep(Duration::from_millis(300));
+        let t = std::time::Instant::now();
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(3), "stop took {:?}", t.elapsed());
     }
 }
