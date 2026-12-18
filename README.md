@@ -248,7 +248,7 @@ make serve-demo    # dashboard with the demo replayed
 make sensor IFACE=en0   # live capture (sudo)
 ```
 
-Requires Rust 1.89 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev`.
+Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev`.
 
 ### Continuous integration
 
