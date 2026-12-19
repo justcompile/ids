@@ -218,6 +218,17 @@ mod tests {
     }
 
     #[test]
+    fn hashed_cdn_names_pass() {
+        // The kinds of names browsers look up all day.
+        let mut det = DnsTunnelDetector::new(DnsTunnelConfig::default());
+        let pkts = [
+            query("5b0e7d21c8f4a3961d6be0f7392ca845.safeframe.googlesyndication.com", 65, 0.0),
+            query("ohttp-relay-safebrowsing-chrome.google.fastly-edge.com", 65, 1.0),
+        ];
+        assert!(run(&mut det, &pkts).is_empty());
+    }
+
+    #[test]
     fn tunnel_detected() {
         let mut det = DnsTunnelDetector::new(DnsTunnelConfig { unique_subdomains: 30, ..Default::default() });
         let mut rng = 12345u64;
