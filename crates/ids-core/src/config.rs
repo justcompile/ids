@@ -222,7 +222,7 @@ impl Default for DnsTunnelConfig {
             enabled: true,
             max_label_len: 52,
             max_qname_len: 150,
-            entropy_threshold: 4.0,
+            entropy_threshold: 4.3,
             entropy_min_len: 24,
             unique_subdomains: 60,
             window_secs: 120,

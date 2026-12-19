@@ -11,7 +11,8 @@
 #   flags:     TCP flags FSRPAUEC, "0" = none; "S+" at least, "SA*" any of
 #   content:   string or list, all must appear; |0d 0a| = hex bytes
 #   nocase:    true → content matching ignores case
-#   regex:     regex over the raw payload
+#   regex:     regex over the raw payload; for short patterns also require
+#              `http:` or a port, or encrypted data will match by chance
 #   min_payload / max_payload: payload size bounds (bytes)
 #   http:      { method, uri, host, user_agent, header }   (regexes, method exact)
 #   dns:       { query: regex, qtype: TXT | [ANY, AXFR] }
@@ -77,8 +78,11 @@ rules:
     title: Command injection attempt
     severity: high
     tags: [web, rce]
+    # Short tokens like "|id " turn up by chance in encrypted or compressed
+    # data (about once per 16 MB), so only look inside HTTP requests.
     network:
       proto: tcp
+      http: { uri: '.' }
       regex: '(?i)(;|%3b|\||%7c|`|%60|\$\(|%24%28)(\s|%20|\+)*(cat|wget|curl|bash|sh|nc|ncat|id|whoami|uname|python[23]?|perl|powershell)(\s|%20|\+|$)'
       dst_ip: $HOME_NET
       min_payload: 16

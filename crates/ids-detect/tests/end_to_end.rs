@@ -6,7 +6,7 @@ use ids_core::config::DetectConfig;
 use ids_core::{Alert, Severity};
 use ids_detect::{load_rules, Engine};
 use ids_net::synth::{generate, SynthOptions};
-use ids_net::{decode, LinkType};
+use ids_net::{decode, AppLayer, LinkType, Packet, TcpFlags, Transport};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -82,4 +82,32 @@ fn every_attack_scenario_is_detected() {
 fn benign_traffic_raises_nothing() {
     let alerts = run(&SynthOptions { minutes: 90, attacks: false, ..Default::default() });
     assert!(alerts.is_empty(), "false positives: {:#?}", alerts.iter().map(|a| a.summary()).collect::<Vec<_>>());
+}
+
+/// Encrypted downloads contain every short byte sequence sooner or later, so
+/// text patterns must not fire on binary data.
+#[test]
+fn shell_tokens_inside_encrypted_data_raise_nothing() {
+    let cfg = DetectConfig::default();
+    let mut engine = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).unwrap();
+    let mut out = Vec::new();
+    for (i, token) in [&b"|id "[..], b"`sh+", b";nc\n", b"$(id\t"].into_iter().enumerate() {
+        let noise: Vec<u8> = (0..700u32).map(|n| (n * 167 + 13) as u8 | 0x80).collect();
+        let pkt = Packet {
+            ts: ids_core::util::secs_to_ts(1_700_000_000.0 + i as f64 * 120.0),
+            src_ip: "203.0.113.10".parse().unwrap(),
+            dst_ip: "192.168.1.20".parse().unwrap(),
+            transport: Transport::Tcp,
+            src_port: 443,
+            dst_port: 50_000,
+            tcp_flags: TcpFlags(TcpFlags::ACK),
+            ttl: 60,
+            wire_len: 1458,
+            payload: [&noise[..], token, &noise[..]].concat(),
+            payload_missing: 0,
+            app: AppLayer::None,
+        };
+        engine.process_packet(&pkt, &mut out);
+    }
+    assert!(out.is_empty(), "false positives: {:#?}", out.iter().map(|a| a.summary()).collect::<Vec<_>>());
 }
