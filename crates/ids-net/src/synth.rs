@@ -4,7 +4,7 @@
 //! of labelled attack scenarios. It exists so the detectors can be tested end
 //! to end and so the dashboard can be tried without capturing real traffic.
 
-use crate::dns;
+use crate::{dns, tls};
 use anyhow::Context;
 use etherparse::PacketBuilder;
 use pcap_file::pcap::{PcapPacket, PcapWriter};
@@ -215,7 +215,11 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
                 let dst = *g.rng.pick(&externals);
                 let req_len = g.rng.range(200, 900) as usize;
                 let resp_len = g.rng.range(1_000, 12_000) as usize;
-                let req = vec![0x17u8; req_len]; // TLS application data look-alike
+                // A ClientHello naming the site (every other one padded past
+                // one segment, like modern browsers), then encrypted data.
+                let padding = if req_len.is_multiple_of(2) { 1_500 } else { 0 };
+                let mut req = tls::build_client_hello(Some(name), &[b"h2", b"http/1.1"], padding);
+                req.extend(vec![0x17u8; req_len]);
                 let sp = g.rng.port();
                 g.tcp_session(t + 0.01, (c, sp), (dst, 443), &req, resp_len);
             }
@@ -318,7 +322,8 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
         // 6. Reverse shell and crypto-miner traffic.
         scenarios.push(Scenario {
             name: "post-exploitation",
-            description: "10.0.0.24 reverse shell to 203.0.113.99:4444; 10.0.0.28 talks Stratum to a mining pool",
+            description: "10.0.0.24 reverse shell to 203.0.113.99:4444; 10.0.0.28 talks Stratum to a mining pool, \
+                          in clear and over TLS to xmr-eu1.nanopool.org",
             start_minute: 28.0,
         });
         let sp = g.rng.port();
@@ -337,6 +342,9 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
             br#"{"id":1,"jsonrpc":"2.0","method":"mining.subscribe","params":["XMRig/6.21.0"]}"#,
             128,
         );
+        // Fixed port: drawing another random one would shift every later scenario.
+        let hello = tls::build_client_hello(Some("xmr-eu1.nanopool.org"), &[], 0);
+        g.tcp_session(at(28.3), (clients[8], 47_001), (Ipv4Addr::new(51, 15, 58, 224), 443), &hello, 600);
 
         // 7. SYN flood with spoofed sources.
         scenarios.push(Scenario {

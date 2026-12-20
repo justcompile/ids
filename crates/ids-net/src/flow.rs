@@ -193,6 +193,7 @@ mod tests {
             src_port: sp,
             dst_port: dp,
             tcp_flags: TcpFlags(flags),
+            tcp_seq: 0,
             ttl: 64,
             wire_len: 60,
             payload: vec![],

@@ -58,6 +58,7 @@ fn every_attack_scenario_is_detected() {
         // post-exploitation
         "NET-1050",
         "NET-1052",
+        "NET-1070",
         // syn flood
         "BHV-SYNFLOOD",
         // exfiltration (anomaly)
@@ -73,6 +74,7 @@ fn every_attack_scenario_is_detected() {
     assert_eq!(find("BHV-BRUTEFORCE").dst_port, Some(22));
     assert_eq!(find("ANOM-BYTES-OUT").src_ip.unwrap().to_string(), "10.0.0.27");
     assert_eq!(find("NET-1014").severity, Severity::Critical);
+    assert_eq!(find("NET-1070").details["tls"]["sni"], "xmr-eu1.nanopool.org");
 
     // Alert volume stays reviewable: thresholds and cooldowns work.
     assert!(alerts.len() < 60, "too noisy: {} alerts", alerts.len());
@@ -101,6 +103,7 @@ fn shell_tokens_inside_encrypted_data_raise_nothing() {
             src_port: 443,
             dst_port: 50_000,
             tcp_flags: TcpFlags(TcpFlags::ACK),
+            tcp_seq: 1,
             ttl: 60,
             wire_len: 1458,
             payload: [&noise[..], token, &noise[..]].concat(),
@@ -127,6 +130,7 @@ fn dns_alerts(names: &[&str]) -> Vec<String> {
             src_port: 50_000,
             dst_port: 53,
             tcp_flags: TcpFlags::default(),
+            tcp_seq: 0,
             ttl: 64,
             wire_len: 42 + payload.len(),
             app: AppLayer::Dns(ids_net::dns::parse(&payload).unwrap()),

@@ -20,6 +20,8 @@ etherparse.workspace = true
 pcap-file.workspace = true
 pcap = { workspace = true, optional = true }
 tracing.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

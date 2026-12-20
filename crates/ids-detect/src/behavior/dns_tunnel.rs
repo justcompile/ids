@@ -189,6 +189,7 @@ mod tests {
             src_port: 40000 + (t as u16),
             dst_port: 53,
             tcp_flags: TcpFlags::default(),
+            tcp_seq: 0,
             ttl: 64,
             wire_len: 42 + payload.len(),
             app: AppLayer::Dns(ids_net::dns::parse(&payload).unwrap()),

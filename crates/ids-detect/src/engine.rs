@@ -7,7 +7,8 @@ use crate::behavior::*;
 use crate::rules::{PacketCtx, RuleSet, ThresholdTracker};
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
-use ids_net::{FlowTable, Packet};
+use ids_net::tls::HelloAssembler;
+use ids_net::{AppLayer, FlowTable, Packet};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -20,6 +21,7 @@ pub struct EngineSnapshot {
     pub protocols: BTreeMap<&'static str, u64>,
     pub dns_queries: u64,
     pub http_requests: u64,
+    pub tls_hellos: u64,
     pub host_events: u64,
     pub flows_total: u64,
     pub flows_active: usize,
@@ -50,6 +52,7 @@ pub struct Engine {
     anomaly: Option<AnomalyDetector>,
     stats: EngineSnapshot,
     talkers: HashMap<IpAddr, u64>,
+    tls: HelloAssembler,
     last_expire: f64,
     last_gc: f64,
     last_ts: f64,
@@ -93,6 +96,7 @@ impl Engine {
             anomaly,
             stats,
             talkers: HashMap::new(),
+            tls: HelloAssembler::new(),
             last_expire: 0.0,
             last_gc: 0.0,
             last_ts: 0.0,
@@ -108,6 +112,20 @@ impl Engine {
     }
 
     pub fn process_packet(&mut self, pkt: &Packet, out: &mut Vec<Alert>) {
+        // A ClientHello split over several segments is analysed with the
+        // segment that completes it.
+        let completed;
+        let pkt = if pkt.is_tcp() && pkt.app == AppLayer::None {
+            match self.tls.on_packet(pkt) {
+                Some(hello) => {
+                    completed = Packet { app: AppLayer::Tls(hello), ..pkt.clone() };
+                    &completed
+                }
+                None => pkt,
+            }
+        } else {
+            pkt
+        };
         let start = out.len();
         let now = pkt.ts_secs();
         self.last_ts = self.last_ts.max(now);
@@ -119,6 +137,9 @@ impl Engine {
         }
         if pkt.http().is_some() {
             self.stats.http_requests += 1;
+        }
+        if pkt.tls().is_some() {
+            self.stats.tls_hellos += 1;
         }
         if self.talkers.len() < MAX_TALKERS || self.talkers.contains_key(&pkt.src_ip) {
             *self.talkers.entry(pkt.src_ip).or_default() += pkt.wire_len as u64;
