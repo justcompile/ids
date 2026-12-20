@@ -111,3 +111,44 @@ fn shell_tokens_inside_encrypted_data_raise_nothing() {
     }
     assert!(out.is_empty(), "false positives: {:#?}", out.iter().map(|a| a.summary()).collect::<Vec<_>>());
 }
+
+/// Each name is queried by a fresh source, so thresholds do not interfere.
+fn dns_alerts(names: &[&str]) -> Vec<String> {
+    let cfg = DetectConfig::default();
+    let mut engine = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).unwrap();
+    let mut out = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let payload = ids_net::dns::build_query(1, name, 1);
+        let pkt = Packet {
+            ts: ids_core::util::secs_to_ts(1_700_000_000.0 + i as f64),
+            src_ip: format!("192.168.1.{}", i + 10).parse().unwrap(),
+            dst_ip: "192.168.1.1".parse().unwrap(),
+            transport: Transport::Udp,
+            src_port: 50_000,
+            dst_port: 53,
+            tcp_flags: TcpFlags::default(),
+            ttl: 64,
+            wire_len: 42 + payload.len(),
+            app: AppLayer::Dns(ids_net::dns::parse(&payload).unwrap()),
+            payload,
+            payload_missing: 0,
+        };
+        engine.process_packet(&pkt, &mut out);
+    }
+    out.into_iter().map(|a| format!("{} {}", a.rule_id, a.details["dns"]["query"].as_str().unwrap_or(""))).collect()
+}
+
+#[test]
+fn mining_pool_lookups_but_not_other_pools() {
+    let benign =
+        ["2.fedora.pool.ntp.org", "0.pool.ntp.org", "pool.example.com", "carpool.example.org", "sqlpool.db.local"];
+    assert!(dns_alerts(&benign).is_empty(), "{:?}", dns_alerts(&benign));
+    let mining = [
+        "pool.supportxmr.com",
+        "xmr-eu1.nanopool.org",
+        "eth.2miners.com",
+        "xmr.pool.minergate.com",
+        "rvn-pool.example.net",
+    ];
+    assert_eq!(dns_alerts(&mining).len(), mining.len(), "{:?}", dns_alerts(&mining));
+}

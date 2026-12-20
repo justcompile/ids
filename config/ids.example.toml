@@ -77,7 +77,7 @@ entropy_min_len = 24
 unique_subdomains = 60
 window_secs = 120
 cooldown_secs = 600
-ignore_suffixes = ["in-addr.arpa", "ip6.arpa", "local"]
+ignore_suffixes = ["in-addr.arpa", "ip6.arpa", "local", "invalid"]
 
 # Connections at highly regular intervals (C2 beacons).
 [detect.beacon]
@@ -88,6 +88,8 @@ min_interval_secs = 5.0
 max_interval_secs = 21600.0
 cooldown_secs = 3600
 ignore_ports = [53, 67, 68, 123, 137, 138, 1900, 5353]
+# Destinations expected to check in regularly, e.g. Apple's 17.0.0.0/8 (iCloud, push).
+ignore_dsts = []
 
 # Authentication failures parsed from host logs.
 [detect.host_auth]

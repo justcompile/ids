@@ -71,7 +71,7 @@ impl Engine {
             net.push(Box::new(DnsTunnelDetector::new(cfg.dns_tunnel.clone())));
         }
         if cfg.beacon.enabled {
-            net.push(Box::new(BeaconDetector::new(cfg.beacon.clone())));
+            net.push(Box::new(BeaconDetector::new(cfg.beacon.clone(), &cfg.vars)?));
         }
         let mut host: Vec<Box<dyn HostDetector>> = Vec::new();
         if cfg.host_auth.enabled {

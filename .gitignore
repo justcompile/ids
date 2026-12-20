@@ -8,3 +8,6 @@ anomaly-baseline.json
 # editor swap files
 *.swp
 *.swo
+
+# local configuration (copy config/ids.example.toml)
+ids.toml

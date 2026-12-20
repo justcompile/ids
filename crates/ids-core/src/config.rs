@@ -227,7 +227,8 @@ impl Default for DnsTunnelConfig {
             unique_subdomains: 60,
             window_secs: 120,
             cooldown_secs: 600,
-            ignore_suffixes: vec!["in-addr.arpa".into(), "ip6.arpa".into(), "local".into()],
+            // `.invalid` never resolves (RFC 6761); browsers query it to probe DNS.
+            ignore_suffixes: vec!["in-addr.arpa".into(), "ip6.arpa".into(), "local".into(), "invalid".into()],
         }
     }
 }
@@ -245,6 +246,9 @@ pub struct BeaconConfig {
     pub cooldown_secs: u64,
     /// Destination ports whose periodic traffic is expected (DNS, NTP, mDNS, SSDP...).
     pub ignore_ports: Vec<u16>,
+    /// Destinations whose periodic traffic is expected, in rule syntax
+    /// (`17.0.0.0/8`, `$HOME_NET`...). Empty = none.
+    pub ignore_dsts: Vec<String>,
 }
 
 impl Default for BeaconConfig {
@@ -257,6 +261,7 @@ impl Default for BeaconConfig {
             max_interval_secs: 6.0 * 3600.0,
             cooldown_secs: 3600,
             ignore_ports: vec![53, 67, 68, 123, 137, 138, 1900, 5353],
+            ignore_dsts: Vec::new(),
         }
     }
 }
