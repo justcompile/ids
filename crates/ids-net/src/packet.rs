@@ -1,5 +1,6 @@
 use crate::dns::DnsMessage;
 use crate::http::HttpRequest;
+use crate::tls::ClientHello;
 use chrono::{DateTime, Utc};
 use std::fmt;
 use std::net::IpAddr;
@@ -92,6 +93,7 @@ pub enum AppLayer {
     None,
     Dns(DnsMessage),
     Http(HttpRequest),
+    Tls(ClientHello),
 }
 
 /// A decoded IP packet with everything the detectors need.
@@ -105,6 +107,8 @@ pub struct Packet {
     pub src_port: u16,
     pub dst_port: u16,
     pub tcp_flags: TcpFlags,
+    /// TCP sequence number (0 for other transports).
+    pub tcp_seq: u32,
     pub ttl: u8,
     /// Bytes on the wire (original length, not the captured length).
     pub wire_len: usize,
@@ -144,6 +148,13 @@ impl Packet {
     pub fn http(&self) -> Option<&HttpRequest> {
         match &self.app {
             AppLayer::Http(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    pub fn tls(&self) -> Option<&ClientHello> {
+        match &self.app {
+            AppLayer::Tls(t) => Some(t),
             _ => None,
         }
     }

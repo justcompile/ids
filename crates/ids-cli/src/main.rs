@@ -357,8 +357,8 @@ fn cmd_pcap(cfg: &Config, explicit_rules: bool, files: &[PathBuf], json: bool, q
     )?;
     writeln!(
         e,
-        "flows     {:>10}   dns queries {}   http requests {}",
-        snap.flows_total, snap.dns_queries, snap.http_requests
+        "flows     {:>10}   dns queries {}   http requests {}   tls hellos {}",
+        snap.flows_total, snap.dns_queries, snap.http_requests, snap.tls_hellos
     )?;
     writeln!(e, "processed in {:.2}s ({:.0} packets/s)", elapsed, snap.packets as f64 / elapsed.max(1e-9))?;
     let total: u64 = c.0.values().sum();

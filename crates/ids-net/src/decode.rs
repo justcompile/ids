@@ -1,7 +1,7 @@
 //! Raw frame → [`Packet`] decoding on top of `etherparse`.
 
 use crate::packet::{AppLayer, Packet, TcpFlags, Transport};
-use crate::{dns, http};
+use crate::{dns, http, tls};
 use chrono::{DateTime, Utc};
 use etherparse::{LaxNetSlice, LaxSlicedPacket, NetSlice, SlicedPacket, TransportSlice};
 use std::net::IpAddr;
@@ -65,6 +65,7 @@ pub fn decode(link: LinkType, ts: DateTime<Utc>, data: &[u8], wire_len: usize) -
         src_port: 0,
         dst_port: 0,
         tcp_flags: TcpFlags::default(),
+        tcp_seq: 0,
         ttl,
         wire_len: wire_len.max(data.len()),
         payload: Vec::new(),
@@ -76,6 +77,7 @@ pub fn decode(link: LinkType, ts: DateTime<Utc>, data: &[u8], wire_len: usize) -
         Some(TransportSlice::Tcp(tcp)) => {
             pkt.transport = Transport::Tcp;
             pkt.src_port = tcp.source_port();
+            pkt.tcp_seq = tcp.sequence_number();
             pkt.dst_port = tcp.destination_port();
             let mut f = 0u8;
             for (set, bit) in [
@@ -184,6 +186,12 @@ fn parse_app(pkt: &Packet) -> AppLayer {
         Transport::Tcp if http::looks_like_request(&pkt.payload) => {
             http::parse(&pkt.payload).map(AppLayer::Http).unwrap_or(AppLayer::None)
         }
+        // Any port: TLS is often used away from 443. A ClientHello split over
+        // several segments is completed later by `tls::HelloAssembler`.
+        Transport::Tcp if tls::looks_like_handshake(&pkt.payload) => match tls::parse_client_hello(&pkt.payload) {
+            tls::Parsed::Hello(h) => AppLayer::Tls(h),
+            _ => AppLayer::None,
+        },
         _ => AppLayer::None,
     }
 }

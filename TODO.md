@@ -16,7 +16,7 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 ## 2. Detection coverage
 
 - [ ] **TCP stream reassembly** (L). Today content/HTTP rules see single segments, so split payloads evade them. Reassemble per flow with a byte cap per direction and run payload rules over the stream; this is the biggest evasion gap.
-- [ ] **TLS metadata** (M). Parse ClientHello for SNI and JA4 fingerprints; add `tls: { sni, ja4 }` to the rule language. Most traffic is encrypted, so this is the best visibility per effort.
+- [x] **TLS metadata** (M). ClientHello SNI, ALPN and JA4 (reassembled when split across segments), a `tls: { sni, ja4, alpn }` rule section and three TLS rules. QUIC is still to do (see protocol parsers).
 - [ ] **Threat-intel lists** (M). Load IP/CIDR, domain and JA4 blocklists (plain text or STIX/TAXII feeds, refreshed on an interval) and match them in a dedicated detector.
 - [ ] **More protocol parsers** (M each). SSH banners (client versions/tools), SMB (lateral movement, PsExec), SMTP, ICMP payload heuristics, QUIC/HTTP3 SNI.
 - [ ] **Snort/Suricata rule import** (L). Translate the common subset (`content`, `pcre`, `flags`, `threshold`, ports/IPs) so community rule sets can be reused.

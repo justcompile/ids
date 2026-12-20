@@ -947,11 +947,13 @@ dependencies = [
  "anyhow",
  "chrono",
  "etherparse",
+ "hex",
  "ids-core",
  "pcap",
  "pcap-file",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tracing",
 ]

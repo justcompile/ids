@@ -16,6 +16,9 @@
 //!       uri: '(?i)union(\s|%20|\+)+select'
 //!   threshold: { count: 1, seconds: 60, track: by_src, type: limit }
 //! ```
+//!
+//! A `tls:` section matches the ClientHello of TLS connections on any TCP
+//! port: `sni`, `ja4` and `alpn`, each a regex.
 
 pub mod addr;
 mod content;
@@ -98,6 +101,8 @@ pub struct NetMatchDef {
     pub http: Option<HttpMatchDef>,
     #[serde(default)]
     pub dns: Option<DnsMatchDef>,
+    #[serde(default)]
+    pub tls: Option<TlsMatchDef>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -127,6 +132,21 @@ pub struct DnsMatchDef {
     /// Query type name(s) or number(s), e.g. TXT, ANY, AXFR.
     #[serde(default)]
     pub qtype: Option<serde_yaml::Value>,
+}
+
+/// Matches a TLS ClientHello. All fields are regexes.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TlsMatchDef {
+    /// Requested server name (lower-cased); a hello without SNI never matches.
+    #[serde(default)]
+    pub sni: Option<String>,
+    /// JA4 fingerprint, e.g. `'^t13d1516h2_8daaf6152771_'` or `'^t..i'` (no SNI).
+    #[serde(default)]
+    pub ja4: Option<String>,
+    /// Any offered ALPN value, e.g. `'^h2$'`.
+    #[serde(default)]
+    pub alpn: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -233,6 +253,13 @@ struct DnsMatch {
 }
 
 #[derive(Debug, Clone)]
+struct TlsMatch {
+    sni: Option<Regex>,
+    ja4: Option<Regex>,
+    alpn: Option<Regex>,
+}
+
+#[derive(Debug, Clone)]
 pub struct NetRule {
     pub meta: RuleMeta,
     proto: Option<Transport>,
@@ -249,6 +276,7 @@ pub struct NetRule {
     max_payload: Option<usize>,
     http: Option<HttpMatch>,
     dns: Option<DnsMatch>,
+    tls: Option<TlsMatch>,
 }
 
 #[derive(Debug, Clone)]
@@ -392,8 +420,21 @@ fn compile_net(meta: RuleMeta, n: NetMatchDef, vars: &BTreeMap<String, String>) 
             Ok(DnsMatch { query: d.query.as_deref().map(|r| compile_regex(r, "dns.query")).transpose()?, qtypes })
         })
         .transpose()?;
+    let tls = n
+        .tls
+        .map(|t| -> anyhow::Result<TlsMatch> {
+            Ok(TlsMatch {
+                sni: t.sni.as_deref().map(|r| compile_regex(r, "tls.sni")).transpose()?,
+                ja4: t.ja4.as_deref().map(|r| compile_regex(r, "tls.ja4")).transpose()?,
+                alpn: t.alpn.as_deref().map(|r| compile_regex(r, "tls.alpn")).transpose()?,
+            })
+        })
+        .transpose()?;
     if http.is_some() && proto.is_some_and(|p| p != Transport::Tcp) {
         bail!("'http' requires proto: tcp");
+    }
+    if tls.is_some() && proto.is_some_and(|p| p != Transport::Tcp) {
+        bail!("'tls' requires proto: tcp");
     }
     Ok(NetRule {
         meta,
@@ -411,6 +452,7 @@ fn compile_net(meta: RuleMeta, n: NetMatchDef, vars: &BTreeMap<String, String>) 
         max_payload: n.max_payload,
         http,
         dns,
+        tls,
     })
 }
 
@@ -523,6 +565,20 @@ impl NetRule {
                 return false;
             }
         }
+        if let Some(t) = &self.tls {
+            let Some(h) = p.tls() else { return false };
+            if let Some(r) = &t.sni {
+                if !h.sni.as_deref().is_some_and(|s| r.is_match(s)) {
+                    return false;
+                }
+            }
+            if t.ja4.as_ref().is_some_and(|r| !r.is_match(&h.ja4)) {
+                return false;
+            }
+            if t.alpn.as_ref().is_some_and(|r| !h.alpn.iter().any(|a| r.is_match(a))) {
+                return false;
+            }
+        }
         if !self.contents.is_empty() {
             if p.payload.is_empty() {
                 return false;
@@ -568,6 +624,12 @@ impl NetRule {
         }
         if let Some(q) = p.dns().and_then(|d| d.first_query()) {
             a = a.detail("dns", serde_json::json!({ "query": q.name, "qtype": ids_net::dns::qtype_name(q.qtype) }));
+        }
+        if let Some(t) = p.tls() {
+            a = a.detail(
+                "tls",
+                serde_json::json!({ "sni": t.sni, "ja4": t.ja4, "alpn": t.alpn, "version": t.version_name() }),
+            );
         }
         if !p.payload.is_empty() {
             a = a.detail("payload_len", p.payload_len()).detail("payload_excerpt", printable_excerpt(&p.payload, 200));

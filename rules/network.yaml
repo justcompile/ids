@@ -16,6 +16,8 @@
 #   min_payload / max_payload: payload size bounds (bytes)
 #   http:      { method, uri, host, user_agent, header }   (regexes, method exact)
 #   dns:       { query: regex, qtype: TXT | [ANY, AXFR] }
+#   tls:       { sni, ja4, alpn }   (regexes over the ClientHello, any TCP port;
+#              ja4 '^t..i' = no server name, '^t1[01]' = TLS 1.1 or older)
 #
 # threshold: { count: N, seconds: S, track: by_src|by_dst|by_rule, type: threshold|limit }
 #   threshold → one alert per window once N matches are seen
@@ -206,6 +208,36 @@ rules:
     severity: medium
     tags: [dns, tor]
     network: { dns: { query: '\.onion$' } }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  # ----------------------------------------------------------------- TLS
+  # The server name (SNI) and client fingerprint (JA4) are the last things a
+  # TLS client sends unencrypted.
+  - id: NET-1070
+    title: TLS connection to a cryptocurrency mining pool
+    severity: high
+    tags: [tls, cryptomining, impact]
+    network:
+      # Same names as NET-1042.
+      tls: { sni: '(?i)(^|\.)((xmr|monero|eth|etc|rvn|ergo?|kas|zec|ltc|btc)[-.]?(pool|stratum)\.|xmr\.|monero|nanopool\.org|minexmr\.com|2miners\.com|f2pool\.com|supportxmr\.com|hashvault\.pro|moneroocean\.stream|minergate\.com|herominers\.com|unmineable\.com|nicehash\.com|c3pool\.(com|org)|ethermine\.org|viabtc\.(com|net)|antpool\.com|kryptex\.network)' }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  - id: NET-1071
+    title: TLS connection to a dynamic DNS or tunnelling service
+    severity: low
+    tags: [tls, c2]
+    description: Often used for C2 and exfiltration; also by developers sharing local servers.
+    network:
+      tls: { sni: '\.(duckdns\.org|no-ip\.(com|org|biz|info)|ddns\.net|hopto\.org|zapto\.org|dynu\.(com|net)|freedns\.afraid\.org|ngrok(-free)?\.(io|app|dev)|trycloudflare\.com|serveo\.net|localhost\.run|lhr\.life|loca\.lt|pinggy\.(io|link))$' }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  - id: NET-1072
+    title: TLS client offering only TLS 1.1 or older
+    severity: low
+    tags: [tls, hygiene]
+    description: Modern clients offer TLS 1.2 or 1.3; old malware and embedded devices often do not.
+    network:
+      tls: { ja4: '^t(1[01]|s[23])' }
     threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
 
   # ------------------------------------------------------- post-exploitation

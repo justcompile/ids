@@ -27,6 +27,7 @@ fn tcp(src: &str, sp: u16, dst: &str, dp: u16, flags: u8, payload: &[u8]) -> Pac
         src_port: sp,
         dst_port: dp,
         tcp_flags: TcpFlags(flags),
+        tcp_seq: 0,
         ttl: 64,
         wire_len: 54 + payload.len(),
         payload: payload.to_vec(),
@@ -245,4 +246,36 @@ fn loads_directory() {
     let set = load_rules(&[dir.path().to_path_buf()], &vars()).unwrap();
     assert_eq!((set.net.len(), set.host.len()), (1, 1));
     assert_eq!(set.sources.len(), 2);
+}
+
+#[test]
+fn tls_section() {
+    let set = rules(
+        r#"
+- { id: SNI, title: sni, network: { tls: { sni: '\.example\.net$' } } }
+- { id: NOSNI, title: no sni, network: { tls: { ja4: '^t..i' } } }
+- { id: H2, title: alpn, network: { proto: tcp, tls: { alpn: '^h2$' } } }
+"#,
+    );
+    let hello = |sni: Option<&str>, alpn: &[&[u8]]| {
+        let payload = ids_net::tls::build_client_hello(sni, alpn, 0);
+        let mut p = tcp("10.0.0.5", 50000, "203.0.113.9", 8443, TcpFlags::ACK | TcpFlags::PSH, &payload);
+        let ids_net::tls::Parsed::Hello(h) = ids_net::tls::parse_client_hello(&payload) else { panic!() };
+        p.app = AppLayer::Tls(h);
+        p
+    };
+    assert_eq!(matches(&set, &hello(Some("api.example.net"), &[b"h2"])), vec!["SNI", "H2"]);
+    assert_eq!(matches(&set, &hello(None, &[b"http/1.1"])), vec!["NOSNI"]);
+    assert!(matches(&set, &hello(Some("example.org"), &[])).is_empty());
+    // Plain TCP data never matches a tls section.
+    assert!(matches(&set, &tcp("10.0.0.5", 1, "203.0.113.9", 2, 0, b"api.example.net")).is_empty());
+
+    let alert = set.net[0].alert(&hello(Some("api.example.net"), &[b"h2"]));
+    assert_eq!(alert.details["tls"]["sni"], "api.example.net");
+    assert_eq!(alert.details["tls"]["version"], "1.3");
+
+    assert!(rule_err("- { id: X, title: x, network: { proto: udp, tls: { sni: a } } }")
+        .contains("'tls' requires proto: tcp"));
+    assert!(rule_err("- { id: X, title: x, network: { tls: { sni: '(' } } }").contains("tls.sni"));
+    assert!(rule_err("- { id: X, title: x, network: { tls: { cert: a } } }").contains("unknown field"));
 }
