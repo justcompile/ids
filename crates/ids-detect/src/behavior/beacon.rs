@@ -2,11 +2,12 @@
 //! intervals (low coefficient of variation of the inter-connection gaps).
 
 use super::NetDetector;
+use crate::rules::IpList;
 use crate::window::Cooldown;
 use ids_core::config::BeaconConfig;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
 use ids_net::{FlowUpdate, Packet, Transport};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 
 type Key = (IpAddr, IpAddr, u16, Transport);
@@ -16,19 +17,27 @@ const HISTORY: usize = 48;
 pub struct BeaconDetector {
     cfg: BeaconConfig,
     ignore_ports: HashSet<u16>,
+    /// `None` when the list is empty: an empty `IpList` would match everything.
+    ignore_dsts: Option<IpList>,
     starts: HashMap<Key, VecDeque<f64>>,
     cooldown: Cooldown<Key>,
 }
 
 impl BeaconDetector {
-    pub fn new(cfg: BeaconConfig) -> Self {
+    pub fn new(cfg: BeaconConfig, vars: &BTreeMap<String, String>) -> anyhow::Result<Self> {
         let cd = cfg.cooldown_secs as f64;
-        BeaconDetector {
+        let ignore_dsts = if cfg.ignore_dsts.is_empty() {
+            None
+        } else {
+            Some(IpList::parse(&cfg.ignore_dsts, vars).map_err(|e| anyhow::anyhow!("beacon.ignore_dsts: {e:#}"))?)
+        };
+        Ok(BeaconDetector {
             ignore_ports: cfg.ignore_ports.iter().copied().collect(),
+            ignore_dsts,
             cfg,
             starts: HashMap::new(),
             cooldown: Cooldown::new(cd),
-        }
+        })
     }
 }
 
@@ -65,7 +74,10 @@ impl NetDetector for BeaconDetector {
         if pkt.is_tcp() && !pkt.tcp_flags.is_syn() {
             return;
         }
-        if self.ignore_ports.contains(&pkt.dst_port) || !is_unicast(pkt.dst_ip) {
+        if self.ignore_ports.contains(&pkt.dst_port)
+            || !is_unicast(pkt.dst_ip)
+            || self.ignore_dsts.as_ref().is_some_and(|l| l.contains(pkt.dst_ip))
+        {
             return;
         }
         let now = pkt.ts_secs();
@@ -153,7 +165,7 @@ mod tests {
 
     #[test]
     fn regular_beacon_detected() {
-        let mut det = BeaconDetector::new(BeaconConfig::default());
+        let mut det = BeaconDetector::new(BeaconConfig::default(), &BTreeMap::new()).unwrap();
         let alerts = run(&mut det, &sessions(|i| 60.0 + if i % 2 == 0 { 0.4 } else { -0.4 }, 12, 443));
         assert_eq!(alerts.len(), 1);
         assert!(alerts[0].details["mean_interval_secs"].as_f64().unwrap() > 59.0);
@@ -161,15 +173,29 @@ mod tests {
 
     #[test]
     fn irregular_traffic_ignored() {
-        let mut det = BeaconDetector::new(BeaconConfig::default());
+        let mut det = BeaconDetector::new(BeaconConfig::default(), &BTreeMap::new()).unwrap();
         let gaps = [5.0, 120.0, 33.0, 7.0, 300.0, 61.0, 12.0, 90.0, 45.0, 2.0, 150.0];
         assert!(run(&mut det, &sessions(|i| gaps[i % gaps.len()], 12, 443)).is_empty());
     }
 
     #[test]
     fn ntp_is_ignored() {
-        let mut det = BeaconDetector::new(BeaconConfig::default());
+        let mut det = BeaconDetector::new(BeaconConfig::default(), &BTreeMap::new()).unwrap();
         assert!(run(&mut det, &sessions(|_| 64.0, 12, 123)).is_empty());
+    }
+
+    #[test]
+    fn ignored_destinations_skipped() {
+        let vars = BTreeMap::from([("APPLE".to_string(), "17.0.0.0/8".to_string())]);
+        let beacon = sessions(|_| 60.0, 12, 443); // to 185.220.101.45
+        for (list, want) in [(vec!["185.220.0.0/16"], 0), (vec!["$APPLE"], 1), (vec!["!185.220.101.45"], 1)] {
+            let cfg = BeaconConfig { ignore_dsts: list.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            let mut det = BeaconDetector::new(cfg, &vars).unwrap();
+            assert_eq!(run(&mut det, &beacon).len(), want, "{list:?}");
+        }
+        let bad = BeaconConfig { ignore_dsts: vec!["not-an-ip".into()], ..Default::default() };
+        let err = BeaconDetector::new(bad, &vars).err().unwrap().to_string();
+        assert!(err.contains("beacon.ignore_dsts"), "{err}");
     }
 
     #[test]

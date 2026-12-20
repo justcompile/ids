@@ -196,7 +196,9 @@ rules:
     severity: medium
     tags: [dns, cryptomining, impact]
     network:
-      dns: { query: '(^|\.)(pool\.|xmr\.|monero|nanopool\.org|minexmr\.com|2miners\.com|f2pool\.com|supportxmr\.com|hashvault\.pro|moneroocean\.stream)' }
+      # Known pools, plus pool hostnames named after a mined coin. A bare
+      # "pool." also matched NTP (pool.ntp.org) and many other services.
+      dns: { query: '(?i)(^|\.)((xmr|monero|eth|etc|rvn|ergo?|kas|zec|ltc|btc)[-.]?(pool|stratum)\.|xmr\.|monero|nanopool\.org|minexmr\.com|2miners\.com|f2pool\.com|supportxmr\.com|hashvault\.pro|moneroocean\.stream|minergate\.com|herominers\.com|unmineable\.com|nicehash\.com|c3pool\.(com|org)|ethermine\.org|viabtc\.(com|net)|antpool\.com|kryptex\.network)' }
     threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
 
   - id: NET-1043
