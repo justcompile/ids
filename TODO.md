@@ -9,7 +9,7 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [ ] **Run the host agent as root on macOS and Linux** (S). Confirm `log stream` auth parsing on macOS and `/var/log/auth.log` / `/var/log/secure` on Linux, and that FIM can read `/etc/sudoers`.
 - [x] **Put the project under git and add CI** (S). GitHub Actions: lint, tests on Ubuntu + macOS, MSRV, no-libpcap build, `cargo audit`, tagged releases, Dependabot.
 - [x] **Linux arm64 release builds** (S). `release.yml` builds `aarch64-unknown-linux-gnu` on the free `ubuntu-24.04-arm` runner now that the repository is public.
-- [ ] **Fuzz the parsers** (M). `cargo-fuzz` targets for `dns::parse`, `http::parse`, `decode::decode` and the pcapng reader — they consume attacker-controlled bytes.
+- [x] **Fuzz the parsers** (M). `cargo-fuzz` targets in `fuzz/` for the capture reader, decoder, DNS, HTTP, TLS, the ClientHello buffer and the whole engine; `make fuzz`, and a CI job (1 minute per target on PRs, 10 weekly).
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
 - [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets).
 

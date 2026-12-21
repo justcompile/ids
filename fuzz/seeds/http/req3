@@ -1,0 +1,5 @@
+GET /images/logo.png HTTP/1.1
+Host: intranet.local
+User-Agent: Mozilla/5.0 (Macintosh)
+Accept: */*
+

@@ -6,10 +6,14 @@ IFACE   ?= en0
 LISTEN  ?= 127.0.0.1:8080
 DEMO    ?= demo.pcap
 PREFIX  ?= /usr/local
+TARGET  ?= tls
+FUZZ_SECS ?= 60
+FUZZ_TARGETS := capture decode dns http tls tls_assembler engine
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e fmt fmt-check clippy lint check \
-        rules-check demo demo-pcap serve-demo serve sensor agent interfaces install uninstall clean
+        rules-check fuzz fuzz-all fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
+        uninstall clean
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target> [IFACE=en0] [LISTEN=127.0.0.1:8080]\n\n"} \
@@ -40,9 +44,11 @@ test-e2e: ## Run only the detection end-to-end test
 
 fmt: ## Format the code
 	$(CARGO) fmt --all
+	cd fuzz && $(CARGO) fmt
 
 fmt-check: ## Check formatting
 	$(CARGO) fmt --all -- --check
+	cd fuzz && $(CARGO) fmt -- --check
 
 clippy: ## Lint with and without the live-capture feature
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
@@ -54,6 +60,21 @@ rules-check: $(BIN) ## Validate the shipped rules
 	$(BIN) --rules rules rules check
 
 check: lint test rules-check ## Everything CI should run
+
+# ---------------------------------------------------------------- fuzzing
+# Needs a nightly toolchain and cargo-fuzz (`cargo install cargo-fuzz`).
+# Crashing inputs are saved to fuzz/artifacts/<target>/.
+
+fuzz: ## Fuzz one parser: make fuzz TARGET=tls [FUZZ_SECS=60]
+	@mkdir -p fuzz/corpus/$(TARGET)
+	cd fuzz && cargo +nightly fuzz run $(TARGET) corpus/$(TARGET) seeds/$(TARGET) -- \
+		-max_total_time=$(FUZZ_SECS) -max_len=16384
+
+fuzz-all: ## Fuzz every target for FUZZ_SECS seconds each
+	@for t in $(FUZZ_TARGETS); do $(MAKE) --no-print-directory fuzz TARGET=$$t || exit 1; done
+
+fuzz-list: ## List the fuzz targets
+	@echo $(FUZZ_TARGETS)
 
 # ------------------------------------------------------------------- run
 
@@ -91,4 +112,5 @@ uninstall: ## Remove the installed binary
 
 clean: ## Remove build output and generated demo files
 	$(CARGO) clean
+	rm -rf fuzz/target
 	rm -f $(DEMO) alerts.jsonl fim-baseline.json anomaly-baseline.json
