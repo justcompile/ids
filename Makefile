@@ -8,7 +8,7 @@ DEMO    ?= demo.pcap
 PREFIX  ?= /usr/local
 TARGET  ?= tls
 FUZZ_SECS ?= 60
-FUZZ_TARGETS := capture decode dns http tls tls_assembler engine
+FUZZ_TARGETS := capture decode dns http tls tls_assembler quic engine
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e fmt fmt-check clippy lint check \

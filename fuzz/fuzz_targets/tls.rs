@@ -1,9 +1,13 @@
 //! The start of a client's TCP stream, possibly a TLS ClientHello.
 #![no_main]
-use ids_net::tls::{parse_client_hello, Parsed};
+use ids_net::tls::{parse_client_hello, parse_handshake, Parsed};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
+    // The same message without TLS records, as QUIC carries it.
+    if let Parsed::Hello(h) = parse_handshake(data, 'q') {
+        assert!(h.ja4.starts_with('q'));
+    }
     if let Parsed::Hello(h) = parse_client_hello(data) {
         // a_b_c with fixed-width parts
         let parts: Vec<&str> = h.ja4.split('_').collect();

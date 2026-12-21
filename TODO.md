@@ -9,16 +9,16 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [ ] **Run the host agent as root on macOS and Linux** (S). Confirm `log stream` auth parsing on macOS and `/var/log/auth.log` / `/var/log/secure` on Linux, and that FIM can read `/etc/sudoers`.
 - [x] **Put the project under git and add CI** (S). GitHub Actions: lint, tests on Ubuntu + macOS, MSRV, no-libpcap build, `cargo audit`, tagged releases, Dependabot.
 - [x] **Linux arm64 release builds** (S). `release.yml` builds `aarch64-unknown-linux-gnu` on the free `ubuntu-24.04-arm` runner now that the repository is public.
-- [x] **Fuzz the parsers** (M). `cargo-fuzz` targets in `fuzz/` for the capture reader, decoder, DNS, HTTP, TLS, the ClientHello buffer and the whole engine; `make fuzz`, and a CI job (1 minute per target on PRs, 10 weekly).
+- [x] **Fuzz the parsers** (M). `cargo-fuzz` targets in `fuzz/` for the capture reader, decoder, DNS, HTTP, TLS, QUIC, the ClientHello buffer and the whole engine; `make fuzz`, and a CI job (1 minute per target on PRs, 10 weekly).
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
 - [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets).
 
 ## 2. Detection coverage
 
 - [ ] **TCP stream reassembly** (L). Today content/HTTP rules see single segments, so split payloads evade them. Reassemble per flow with a byte cap per direction and run payload rules over the stream; this is the biggest evasion gap.
-- [x] **TLS metadata** (M). ClientHello SNI, ALPN and JA4 (reassembled when split across segments), a `tls: { sni, ja4, alpn }` rule section and three TLS rules. QUIC is still to do (see protocol parsers).
+- [x] **TLS metadata** (M). ClientHello SNI, ALPN and JA4 (reassembled when split across segments), a `tls: { sni, ja4, alpn }` rule section and three TLS rules. QUIC v1/v2 Initial packets are decrypted for the same fields.
 - [ ] **Threat-intel lists** (M). Load IP/CIDR, domain and JA4 blocklists (plain text or STIX/TAXII feeds, refreshed on an interval) and match them in a dedicated detector.
-- [ ] **More protocol parsers** (M each). SSH banners (client versions/tools), SMB (lateral movement, PsExec), SMTP, ICMP payload heuristics, QUIC/HTTP3 SNI.
+- [ ] **More protocol parsers** (M each). SSH banners (client versions/tools), SMB (lateral movement, PsExec), SMTP, ICMP payload heuristics.
 - [ ] **Snort/Suricata rule import** (L). Translate the common subset (`content`, `pcre`, `flags`, `threshold`, ports/IPs) so community rule sets can be reused.
 - [ ] **Anomaly model improvements** (M). Time-of-day/day-of-week seasonality, extra metrics (DNS query volume, first-seen destinations, new listening ports), and per-host "never seen before" peer detection.
 - [ ] **Kernel-level host telemetry** (L). eBPF (`aya`) on Linux and EndpointSecurity on macOS for process exec, network connect and file events — removes the 2 s polling gap and attributes connections to processes.

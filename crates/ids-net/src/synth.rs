@@ -4,7 +4,7 @@
 //! of labelled attack scenarios. It exists so the detectors can be tested end
 //! to end and so the dashboard can be tried without capturing real traffic.
 
-use crate::{dns, tls};
+use crate::{dns, quic, tls};
 use anyhow::Context;
 use etherparse::PacketBuilder;
 use pcap_file::pcap::{PcapPacket, PcapWriter};
@@ -167,6 +167,56 @@ impl Gen {
         t
     }
 
+    /// An HTTP/3 connection: the client's Initial packets (two when the
+    /// ClientHello does not fit in one, like Chrome's), an undecryptable
+    /// server Initial, then short-header packets each way. Draws no random
+    /// numbers, so adding it does not shift the rest of the capture.
+    fn quic_session(
+        &mut self,
+        t: f64,
+        c: (Ipv4Addr, u16),
+        s: (Ipv4Addr, u16),
+        sni: &str,
+        padding: usize,
+        resp_len: usize,
+    ) {
+        let hello = tls::build_client_hello(Some(sni), &[b"h3"], padding)[5..].to_vec();
+        let dcid: Vec<u8> = (0..8u8).map(|i| (c.1 >> (i % 2 * 8)) as u8 ^ i.wrapping_mul(37)).collect();
+        let scid = [0x5c, c.0.octets()[3]];
+        let split = hello.len().min(1_000);
+        let mut t = t;
+        let first = quic::crypto_frame(0, &hello[..split]);
+        self.frames.push((
+            t,
+            udp_frame(c.0, c.1, s.0, s.1, &quic::build_client_initial(quic::VERSION_1, &dcid, &scid, 0, &first)),
+        ));
+        if split < hello.len() {
+            let rest = quic::crypto_frame(split as u64, &hello[split..]);
+            t += 0.0002;
+            self.frames.push((
+                t,
+                udp_frame(c.0, c.1, s.0, s.1, &quic::build_client_initial(quic::VERSION_1, &dcid, &scid, 1, &rest)),
+            ));
+        }
+        // The server's Initial is protected with server keys we cannot derive.
+        t += 0.02;
+        let mut server = quic::build_client_initial(quic::VERSION_1, &scid, &[0x5e; 8], 0, &[0x02, 0, 0, 0, 0]);
+        let last = server.len() - 1;
+        server[last] ^= 0xff;
+        self.frames.push((t, udp_frame(s.0, s.1, c.0, c.1, &server)));
+        let mut remaining = resp_len;
+        while remaining > 0 {
+            let n = remaining.min(1_200);
+            t += 0.0003;
+            let mut short = vec![0x40 | (n as u8 & 0x3f)];
+            short.extend(vec![b'q'; n - 1]);
+            self.frames.push((t, udp_frame(s.0, s.1, c.0, c.1, &short)));
+            remaining -= n;
+        }
+        t += 0.01;
+        self.frames.push((t, udp_frame(c.0, c.1, s.0, s.1, &[0x41; 40])));
+    }
+
     fn dns_query(&mut self, t: f64, client: Ipv4Addr, resolver: Ipv4Addr, name: &str, qtype: u16) {
         let id = self.rng.next() as u16;
         let sp = self.rng.port();
@@ -221,7 +271,12 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
                 let mut req = tls::build_client_hello(Some(name), &[b"h2", b"http/1.1"], padding);
                 req.extend(vec![0x17u8; req_len]);
                 let sp = g.rng.port();
-                g.tcp_session(t + 0.01, (c, sp), (dst, 443), &req, resp_len);
+                if req_len.is_multiple_of(3) {
+                    // About a third over HTTP/3 instead.
+                    g.quic_session(t + 0.01, (c, sp), (dst, 443), name, padding, resp_len);
+                } else {
+                    g.tcp_session(t + 0.01, (c, sp), (dst, 443), &req, resp_len);
+                }
             }
             // Occasional plain HTTP to the internal web server.
             if g.rng.range(0, 4) == 0 {
@@ -368,6 +423,21 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
         let sp = g.rng.port();
         let blob = vec![0x5Au8; 4_000_000];
         g.tcp_session(at(33.0), (clients[7], sp), (Ipv4Addr::new(198, 51, 100, 200), 443), &blob, 200);
+
+        // 9. HTTP/3 to a Cloudflare quick tunnel, seen only in QUIC Initial packets.
+        scenarios.push(Scenario {
+            name: "quic-tunnel",
+            description: "10.0.0.26 fetches from a *.trycloudflare.com tunnel over HTTP/3 (QUIC)",
+            start_minute: 34.0,
+        });
+        g.quic_session(
+            at(34.0),
+            (clients[6], 51_234),
+            (Ipv4Addr::new(104, 16, 230, 132), 443),
+            "silver-river-forms-tide.trycloudflare.com",
+            1_500,
+            8_000,
+        );
     }
 
     g.frames.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -403,7 +473,7 @@ mod tests {
     #[test]
     fn full_scenario_set() {
         let (frames, summary) = generate(&SynthOptions::default());
-        assert_eq!(summary.scenarios.len(), 8);
+        assert_eq!(summary.scenarios.len(), 9);
         assert!(frames.len() > 10_000);
         assert!(frames.windows(2).all(|w| w[0].0 <= w[1].0));
     }

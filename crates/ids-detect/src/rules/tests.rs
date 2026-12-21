@@ -274,8 +274,10 @@ fn tls_section() {
     assert_eq!(alert.details["tls"]["sni"], "api.example.net");
     assert_eq!(alert.details["tls"]["version"], "1.3");
 
-    assert!(rule_err("- { id: X, title: x, network: { proto: udp, tls: { sni: a } } }")
-        .contains("'tls' requires proto: tcp"));
+    assert!(
+        rule_err("- { id: X, title: x, network: { proto: icmp, tls: { sni: a } } }").contains("'tls' requires proto")
+    );
+    rules("- { id: X, title: x, network: { proto: udp, tls: { sni: a } } }");
     assert!(rule_err("- { id: X, title: x, network: { tls: { sni: '(' } } }").contains("tls.sni"));
     assert!(rule_err("- { id: X, title: x, network: { tls: { cert: a } } }").contains("unknown field"));
 }

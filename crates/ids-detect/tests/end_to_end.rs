@@ -59,6 +59,7 @@ fn every_attack_scenario_is_detected() {
         "NET-1050",
         "NET-1052",
         "NET-1070",
+        "NET-1071",
         // syn flood
         "BHV-SYNFLOOD",
         // exfiltration (anomaly)
@@ -75,6 +76,9 @@ fn every_attack_scenario_is_detected() {
     assert_eq!(find("ANOM-BYTES-OUT").src_ip.unwrap().to_string(), "10.0.0.27");
     assert_eq!(find("NET-1014").severity, Severity::Critical);
     assert_eq!(find("NET-1070").details["tls"]["sni"], "xmr-eu1.nanopool.org");
+    let tunnel = find("NET-1071");
+    assert_eq!(tunnel.details["tls"]["sni"], "silver-river-forms-tide.trycloudflare.com");
+    assert!(tunnel.details["tls"]["ja4"].as_str().unwrap().starts_with("q13d"));
 
     // Alert volume stays reviewable: thresholds and cooldowns work.
     assert!(alerts.len() < 60, "too noisy: {} alerts", alerts.len());

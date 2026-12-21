@@ -945,6 +945,7 @@ name = "ids-net"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "chrono",
  "etherparse",
  "hex",
