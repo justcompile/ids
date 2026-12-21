@@ -42,12 +42,14 @@ jobs:
           workspaces: fuzz
       - name: Build
         shell: bash # -eo pipefail, so a failing build is not hidden by tee
-        # Compiler errors are repeated as an annotation, which shows on the
-        # run's summary page without opening the log.
+        # Versions and compiler errors are repeated as annotations, which show
+        # on the run's summary page without opening the log.
         run: |
+          echo "::notice title=Toolchain::$(rustc +nightly -V) / $(cargo fuzz --version)"
           cd fuzz
           if ! cargo +nightly fuzz build 2>&1 | tee build.log; then
-            msg=$(grep -E -B2 -A25 '^error' build.log | head -80 | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')
+            grep -E -B2 -A25 '^error' build.log > errors.txt || true
+            msg=$(head -n 80 errors.txt | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')
             echo "::error title=Fuzz build failed::${msg:-no error lines; see the log}"
             exit 1
           fi
