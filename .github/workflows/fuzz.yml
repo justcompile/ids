@@ -42,10 +42,12 @@ jobs:
           workspaces: fuzz
       - name: Build
         shell: bash # -eo pipefail, so a failing build is not hidden by tee
+        env:
+          CARGO_TERM_COLOR: never # plain text, so errors can be found below
         # Versions and compiler errors are repeated as annotations, which show
         # on the run's summary page without opening the log.
         run: |
-          echo "::notice title=Toolchain::$(rustc +nightly -V) / $(cargo fuzz --version)"
+          echo "::notice title=Toolchain::$(rustc +nightly -V) / $(cargo fuzz --version) / $(uname -m)"
           cd fuzz
           if ! cargo +nightly fuzz build 2>&1 | tee build.log; then
             grep -E -B2 -A25 '^error' build.log > errors.txt || true
