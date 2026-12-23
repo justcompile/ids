@@ -274,7 +274,7 @@ make fuzz TARGET=tls FUZZ_SECS=300   # one target
 make fuzz-all                        # every target, 60 s each
 ```
 
-A crash leaves the input in `fuzz/artifacts/<target>/`. Reproduce it with `cd fuzz && cargo +nightly fuzz run <target> <file>`, then add it as a unit test next to the parser before fixing.
+A crash leaves the input in `fuzz/artifacts/<target>/`. Reproduce it with `cd fuzz && cargo +nightly fuzz run --target $(rustc -vV | sed -n 's/^host: //p') <target> <file>`, then add it as a unit test next to the parser before fixing.
 
 Planned work is tracked in [TODO.md](TODO.md).
 
