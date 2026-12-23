@@ -8,7 +8,7 @@ DEMO    ?= demo.pcap
 PREFIX  ?= /usr/local
 TARGET  ?= tls
 FUZZ_SECS ?= 60
-FUZZ_TARGETS := capture decode dns http tls tls_assembler engine
+FUZZ_TARGETS := capture decode dns http tls tls_assembler quic engine
 # Always this machine's own target: a prebuilt cargo-fuzz (CI's is a static
 # musl binary) otherwise builds for the platform it was compiled for.
 FUZZ_TRIPLE  ?= $(shell rustc +nightly -vV 2>/dev/null | sed -n 's/^host: //p')

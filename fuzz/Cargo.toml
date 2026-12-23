@@ -65,6 +65,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "quic"
+path = "fuzz_targets/quic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "engine"
 path = "fuzz_targets/engine.rs"
 test = false

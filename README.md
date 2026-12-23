@@ -10,7 +10,7 @@ Three detection methods run over the same event stream:
 
 | Method | What it catches |
 |---|---|
-| **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP, DNS and TLS fields (server name, JA4 fingerprint), or host event fields. 45 rules ship in `rules/`. |
+| **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP, DNS and TLS fields (server name and JA4 fingerprint, from TLS over TCP and from QUIC/HTTP/3), or host event fields. 45 rules ship in `rules/`. |
 | **Behaviour** | Port scans and host sweeps, SYN floods, brute force, DNS tunnelling, C2 beaconing, authentication failure bursts ("success after failures"), file integrity and persistence changes. |
 | **Anomaly** | Per-host EWMA baselines of outbound bytes, packets, connections and fan-out; flags large z-score deviations. The baseline can be learned from a capture and saved. |
 
@@ -37,7 +37,7 @@ ids serve --replay demo.pcap
 `ids pcap demo.pcap` detects every scenario in the synthetic capture:
 
 ```
-alerts            25   critical 2 · high 11 · medium 12
+alerts            26   critical 2 · high 11 · medium 12 · low 1
        1  BHV-BEACON             Periodic beaconing (possible C2)
        1  BHV-PORTSCAN           Port scan detected
        1  BHV-BRUTEFORCE         Possible SSH brute force
@@ -47,6 +47,7 @@ alerts            25   critical 2 · high 11 · medium 12
        1  NET-1014               Log4Shell JNDI lookup (CVE-2021-44228)
        1  NET-1050               Reverse shell command in traffic
        1  NET-1070               TLS connection to a cryptocurrency mining pool
+       1  NET-1071               TLS connection to a dynamic DNS or tunnelling service
        ...
 ```
 
@@ -136,7 +137,7 @@ The network match keys are:
 - `regex`, `min_payload`, `max_payload`
 - `http`: `method`, `uri`, `host`, `user_agent`, `header`
 - `dns`: `query`, `qtype`
-- `tls`: `sni`, `ja4`, `alpn`, matched against the TLS ClientHello on any TCP port, including ones split over several segments
+- `tls`: `sni`, `ja4`, `alpn`, matched against the TLS ClientHello on any TCP port (including ones split over several segments) and in QUIC Initial packets on any UDP port. QUIC fingerprints start with `q`, so `ja4: '^q'` matches only HTTP/3 and other QUIC connections
 
 The full reference is at the top of [`rules/network.yaml`](rules/network.yaml) and [`rules/host.yaml`](rules/host.yaml).
 
@@ -237,7 +238,7 @@ The engine is single-threaded and uses packet timestamps rather than wall-clock 
 
 - **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
 - **No TCP stream reassembly.** Content and HTTP matching inspect individual segments, so a pattern split across two segments is missed.
-- **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello, flows, DNS, beaconing and anomalies. QUIC (HTTP/3 over UDP) is not parsed yet, so its server names are not seen.
+- **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name; ids then sees the outer, public name.
 - **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
 
@@ -266,7 +267,7 @@ Dependabot opens weekly grouped PRs for Cargo dependencies and GitHub Actions. T
 
 ### Fuzzing
 
-Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), and `engine` (frames and log lines through every detector with the shipped rules). Seeds from the synthetic capture are in `fuzz/seeds/`.
+Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), `quic` (Initial packets, raw and properly encrypted), and `engine` (frames and log lines through every detector with the shipped rules). Seeds from the synthetic capture are in `fuzz/seeds/`.
 
 ```sh
 rustup toolchain install nightly && cargo install cargo-fuzz
@@ -287,4 +288,4 @@ If you change a rule or a threshold, run it.
 
 ## Acknowledgements
 
-TLS client fingerprints use [JA4](https://github.com/FoxIO-LLC/ja4) by FoxIO, implemented from its specification (JA4 is BSD 3-Clause licensed). The implementation matches FoxIO's reference output for all 137 TCP ClientHellos in their test captures.
+TLS client fingerprints use [JA4](https://github.com/FoxIO-LLC/ja4) by FoxIO, implemented from its specification (JA4 is BSD 3-Clause licensed). The implementation matches FoxIO's reference output for all 180 ClientHellos in their test captures (137 over TCP, 43 over QUIC). QUIC Initial decryption follows RFC 9001 and RFC 9369 and is tested against their example packets.

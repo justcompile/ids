@@ -16,7 +16,8 @@
 #   min_payload / max_payload: payload size bounds (bytes)
 #   http:      { method, uri, host, user_agent, header }   (regexes, method exact)
 #   dns:       { query: regex, qtype: TXT | [ANY, AXFR] }
-#   tls:       { sni, ja4, alpn }   (regexes over the ClientHello, any TCP port;
+#   tls:       { sni, ja4, alpn }   (regexes over the ClientHello: TLS on any TCP port,
+#              QUIC on any UDP port; ja4 '^q' = QUIC;
 #              ja4 '^t..i' = no server name, '^t1[01]' = TLS 1.1 or older)
 #
 # threshold: { count: N, seconds: S, track: by_src|by_dst|by_rule, type: threshold|limit }
@@ -212,7 +213,8 @@ rules:
 
   # ----------------------------------------------------------------- TLS
   # The server name (SNI) and client fingerprint (JA4) are the last things a
-  # TLS client sends unencrypted.
+  # TLS client sends unencrypted; QUIC (HTTP/3) sends them in Initial
+  # packets whose keys are public, so these rules cover both.
   - id: NET-1070
     title: TLS connection to a cryptocurrency mining pool
     severity: high

@@ -18,7 +18,8 @@
 //! ```
 //!
 //! A `tls:` section matches the ClientHello of TLS connections on any TCP
-//! port: `sni`, `ja4` and `alpn`, each a regex.
+//! port and of QUIC connections on any UDP port: `sni`, `ja4` and `alpn`,
+//! each a regex. QUIC fingerprints start with `q`, TLS-over-TCP ones with `t`.
 
 pub mod addr;
 mod content;
@@ -433,8 +434,8 @@ fn compile_net(meta: RuleMeta, n: NetMatchDef, vars: &BTreeMap<String, String>) 
     if http.is_some() && proto.is_some_and(|p| p != Transport::Tcp) {
         bail!("'http' requires proto: tcp");
     }
-    if tls.is_some() && proto.is_some_and(|p| p != Transport::Tcp) {
-        bail!("'tls' requires proto: tcp");
+    if tls.is_some() && proto.is_some_and(|p| p != Transport::Tcp && p != Transport::Udp) {
+        bail!("'tls' requires proto: tcp (TLS) or udp (QUIC)");
     }
     Ok(NetRule {
         meta,

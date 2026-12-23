@@ -22,6 +22,7 @@ pcap = { workspace = true, optional = true }
 tracing.workspace = true
 sha2.workspace = true
 hex.workspace = true
+aws-lc-rs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

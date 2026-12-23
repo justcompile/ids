@@ -7,8 +7,9 @@ use crate::behavior::*;
 use crate::rules::{PacketCtx, RuleSet, ThresholdTracker};
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
+use ids_net::quic::InitialAssembler;
 use ids_net::tls::HelloAssembler;
-use ids_net::{AppLayer, FlowTable, Packet};
+use ids_net::{AppLayer, FlowTable, Packet, Transport};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -53,6 +54,7 @@ pub struct Engine {
     stats: EngineSnapshot,
     talkers: HashMap<IpAddr, u64>,
     tls: HelloAssembler,
+    quic: InitialAssembler,
     last_expire: f64,
     last_gc: f64,
     last_ts: f64,
@@ -97,6 +99,7 @@ impl Engine {
             stats,
             talkers: HashMap::new(),
             tls: HelloAssembler::new(),
+            quic: InitialAssembler::new(),
             last_expire: 0.0,
             last_gc: 0.0,
             last_ts: 0.0,
@@ -112,19 +115,20 @@ impl Engine {
     }
 
     pub fn process_packet(&mut self, pkt: &Packet, out: &mut Vec<Alert>) {
-        // A ClientHello split over several segments is analysed with the
-        // segment that completes it.
+        // A ClientHello split over several TCP segments, or carried in
+        // QUIC Initial packets, is analysed with the packet that completes it.
+        let hello = match (pkt.transport, &pkt.app) {
+            (Transport::Tcp, AppLayer::None) => self.tls.on_packet(pkt),
+            (Transport::Udp, AppLayer::None) => self.quic.on_packet(pkt),
+            _ => None,
+        };
         let completed;
-        let pkt = if pkt.is_tcp() && pkt.app == AppLayer::None {
-            match self.tls.on_packet(pkt) {
-                Some(hello) => {
-                    completed = Packet { app: AppLayer::Tls(hello), ..pkt.clone() };
-                    &completed
-                }
-                None => pkt,
+        let pkt = match hello {
+            Some(hello) => {
+                completed = Packet { app: AppLayer::Tls(hello), ..pkt.clone() };
+                &completed
             }
-        } else {
-            pkt
+            None => pkt,
         };
         let start = out.len();
         let now = pkt.ts_secs();

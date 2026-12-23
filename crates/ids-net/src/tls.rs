@@ -101,8 +101,19 @@ pub fn parse_client_hello(stream: &[u8]) -> Parsed {
             want = Some(4 + n);
         }
     }
-    let n = want.unwrap_or(0);
-    match parse_body(&msg[4..n]) {
+    parse_handshake(&msg[..want.unwrap_or(0)], 't')
+}
+
+/// Parses a ClientHello handshake message (no record header), as carried in
+/// QUIC CRYPTO frames. `proto` is the JA4 protocol: `t` (TCP) or `q` (QUIC).
+pub fn parse_handshake(msg: &[u8], proto: char) -> Parsed {
+    let [ty, a, b, c, ..] = *msg else { return Parsed::Incomplete };
+    let n = (a as usize) << 16 | (b as usize) << 8 | c as usize;
+    if ty != CLIENT_HELLO || n > MAX_HELLO_BYTES {
+        return Parsed::Invalid;
+    }
+    let Some(body) = msg.get(4..4 + n) else { return Parsed::Incomplete };
+    match parse_body(body, proto) {
         Some(h) => Parsed::Hello(h),
         None => Parsed::Invalid,
     }
@@ -151,7 +162,7 @@ fn is_grease(v: u16) -> bool {
     v & 0x0f0f == 0x0a0a && v >> 8 == v & 0xff
 }
 
-fn parse_body(body: &[u8]) -> Option<ClientHello> {
+fn parse_body(body: &[u8], proto: char) -> Option<ClientHello> {
     let mut r = Reader(body);
     let legacy_version = r.u16()?;
     r.take(32)?; // random
@@ -199,7 +210,7 @@ fn parse_body(body: &[u8]) -> Option<ClientHello> {
         }
     }
     let version = versions.iter().copied().max().unwrap_or(legacy_version);
-    let ja4 = ja4(version, &ciphers, &extensions, alpn_raw.first().copied(), &sig_algs);
+    let ja4 = ja4(proto, version, &ciphers, &extensions, alpn_raw.first().copied(), &sig_algs);
     Some(ClientHello {
         version,
         sni,
@@ -208,9 +219,17 @@ fn parse_body(body: &[u8]) -> Option<ClientHello> {
     })
 }
 
-/// JA4 for TLS over TCP. `ciphers`, `extensions` and `sig_algs` are in wire
-/// order with GREASE removed; `extensions` includes SNI and ALPN.
-pub fn ja4(version: u16, ciphers: &[u16], extensions: &[u16], first_alpn: Option<&[u8]>, sig_algs: &[u16]) -> String {
+/// JA4 of a ClientHello. `proto` is `t` for TCP or `q` for QUIC;
+/// `ciphers`, `extensions` and `sig_algs` are in wire order with GREASE
+/// removed, and `extensions` includes SNI and ALPN.
+pub fn ja4(
+    proto: char,
+    version: u16,
+    ciphers: &[u16],
+    extensions: &[u16],
+    first_alpn: Option<&[u8]>,
+    sig_algs: &[u16],
+) -> String {
     let ver = match version {
         0x0304 => "13",
         0x0303 => "12",
@@ -236,7 +255,7 @@ pub fn ja4(version: u16, ciphers: &[u16], extensions: &[u16], first_alpn: Option
             }
         }
     };
-    let a = format!("t{ver}{sni}{:02}{:02}{alpn}", ciphers.len().min(99), extensions.len().min(99));
+    let a = format!("{proto}{ver}{sni}{:02}{:02}{alpn}", ciphers.len().min(99), extensions.len().min(99));
 
     let hex_list = |v: &[u16]| v.iter().map(|x| format!("{x:04x}")).collect::<Vec<_>>().join(",");
     let hash12 = |s: &str| hex::encode(Sha256::digest(s.as_bytes()))[..12].to_string();
@@ -451,7 +470,7 @@ mod tests {
 
     #[test]
     fn spec_rules_for_alpn_and_empty_lists() {
-        let a = |alpn: &[u8]| ja4(0x0303, &[0x1301], &[0x0010], Some(alpn), &[])[6..10].to_string();
+        let a = |alpn: &[u8]| ja4('t', 0x0303, &[0x1301], &[0x0010], Some(alpn), &[])[6..10].to_string();
         // Examples from the specification.
         for (alpn, want) in [
             (&[0xab][..], "ab"),
@@ -467,11 +486,11 @@ mod tests {
         ] {
             assert_eq!(&a(alpn)[2..], want, "{alpn:02x?}");
         }
-        assert_eq!(ja4(0x0303, &[], &[], None, &[]), "t12i000000_000000000000_000000000000");
+        assert_eq!(ja4('t', 0x0303, &[], &[], None, &[]), "t12i000000_000000000000_000000000000");
         // Without signature algorithms the hash has no trailing underscore part.
         let exts = [0x0005, 0x000a, 0x000b, 0x000d, 0x0012, 0x0015, 0x0017, 0x001b, 0x0023, 0x002b, 0x002d, 0x0033];
         let exts = [&exts[..], &[0x4469, 0xff01]].concat();
-        assert!(ja4(0x0304, &[0x1301], &exts, None, &[]).ends_with("_6d807ffa2a79"));
+        assert!(ja4('t', 0x0304, &[0x1301], &exts, None, &[]).ends_with("_6d807ffa2a79"));
     }
 
     #[test]

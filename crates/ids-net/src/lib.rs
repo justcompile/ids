@@ -1,5 +1,5 @@
 //! Network sensor plumbing: turning raw frames into [`Packet`]s with parsed
-//! DNS/HTTP/TLS, tracking bidirectional flows, and reading packets from pcap
+//! DNS/HTTP/TLS/QUIC, tracking bidirectional flows, and reading packets from pcap
 //! files or (with the `live` feature) a network interface.
 
 pub mod capture;
@@ -8,6 +8,7 @@ pub mod dns;
 pub mod flow;
 pub mod http;
 pub mod packet;
+pub mod quic;
 pub mod synth;
 pub mod tls;
 
