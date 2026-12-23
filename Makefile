@@ -9,10 +9,14 @@ PREFIX  ?= /usr/local
 TARGET  ?= tls
 FUZZ_SECS ?= 60
 FUZZ_TARGETS := capture decode dns http tls tls_assembler quic engine
+# Always this machine's own target: a prebuilt cargo-fuzz (CI's is a static
+# musl binary) otherwise builds for the platform it was compiled for.
+FUZZ_TRIPLE  ?= $(shell rustc +nightly -vV 2>/dev/null | sed -n 's/^host: //p')
+FUZZ_CARGO   := cargo +nightly fuzz
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e fmt fmt-check clippy lint check \
-        rules-check fuzz fuzz-all fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
+        rules-check fuzz fuzz-build fuzz-all fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
         uninstall clean
 
 help: ## Show this help
@@ -67,8 +71,11 @@ check: lint test rules-check ## Everything CI should run
 
 fuzz: ## Fuzz one parser: make fuzz TARGET=tls [FUZZ_SECS=60]
 	@mkdir -p fuzz/corpus/$(TARGET)
-	cd fuzz && cargo +nightly fuzz run $(TARGET) corpus/$(TARGET) seeds/$(TARGET) -- \
+	cd fuzz && $(FUZZ_CARGO) run --target $(FUZZ_TRIPLE) $(TARGET) corpus/$(TARGET) seeds/$(TARGET) -- \
 		-max_total_time=$(FUZZ_SECS) -max_len=16384
+
+fuzz-build: ## Build every fuzz target
+	cd fuzz && $(FUZZ_CARGO) build --target $(FUZZ_TRIPLE)
 
 fuzz-all: ## Fuzz every target for FUZZ_SECS seconds each
 	@for t in $(FUZZ_TARGETS); do $(MAKE) --no-print-directory fuzz TARGET=$$t || exit 1; done
