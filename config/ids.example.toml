@@ -115,6 +115,33 @@ monitored = "$HOME_NET"
 learn_only = false
 cooldown_secs = 900
 
+# Threat-intel lists: one IP, CIDR, domain or JA4 per line (hosts-file lines
+# and # / ; comments are fine). See `ids intel --help`.
+[detect.intel]
+cache_dir = "intel-cache"     # downloaded copies, kept across restarts
+refresh_secs = 21600          # download again after 6 h; local files reload on change
+alert_every_secs = 3600       # one alert per host and indicator per hour
+
+# Botnet C2 servers (abuse.ch Feodo Tracker, no key needed).
+# [[detect.intel.lists]]
+# name = "feodo"
+# url = "https://feodotracker.abuse.ch/downloads/ipblocklist.txt"
+# severity = "high"
+
+# Since 21 October 2026, abuse.ch's URLhaus and ThreatFox exports need a free
+# Auth-Key (https://auth.abuse.ch/), which goes in the URL. Copy the export
+# URL from their site; ids never prints it, but keep this file private.
+# [[detect.intel.lists]]
+# name = "threatfox"
+# url = "https://threatfox-api.abuse.ch/v2/files/exports/YOUR-AUTH-KEY/..."
+# severity = "medium"
+
+# Your own list.
+# [[detect.intel.lists]]
+# name = "local"
+# path = "intel/local.txt"
+# severity = "high"
+
 # ---------------------------------------------------------------------- agent
 # Path defaults depend on the OS (macOS vs Linux); these are the Linux ones.
 

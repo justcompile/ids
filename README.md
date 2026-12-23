@@ -12,6 +12,7 @@ Three detection methods run over the same event stream:
 |---|---|
 | **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP, DNS and TLS fields (server name and JA4 fingerprint, from TLS over TCP and from QUIC/HTTP/3), or host event fields. 47 rules ship in `rules/`. |
 | **Behaviour** | Port scans and host sweeps, SYN floods, brute force, DNS tunnelling, C2 beaconing, authentication failure bursts ("success after failures"), file integrity and persistence changes. |
+| **Threat intel** | Lists of known-bad addresses, networks, domains and JA4 fingerprints, from files or HTTPS feeds, refreshed while running and matched against connections, DNS lookups, TLS server names and HTTP hosts. |
 | **Anomaly** | Per-host EWMA baselines of outbound bytes, packets, connections and fan-out; flags large z-score deviations. The baseline can be learned from a capture and saved. |
 
 Alerts are EVE-style JSON lines, so you can ship them to Loki, Elastic, Splunk or any SIEM, and they stream live to the dashboard. When the source looked the destination up in DNS, alerts carry the name as `dst_name`, so a beacon to a bare address still says which domain it belongs to.
@@ -158,6 +159,32 @@ ids pcap normal-week.pcap --learn --baseline baseline.json
 sudo ids sensor -i eth0 --baseline baseline.json   # updated and re-saved every 5 minutes
 ```
 
+## Threat intel
+
+Add lists to `[detect.intel]` in the config. Each is a local file (`path`) or an HTTPS download (`url`) with one indicator per line. ids recognises the kind of each line, so one list can mix them:
+
+```
+# comments after # or ;
+203.0.113.7                              address
+198.51.100.0/24 ; SBL123                 network
+0.0.0.0 bad.example                      hosts-file line: the domain
+bad.example                              domain (and its subdomains)
+t13d1516h2_8daaf6152771_02713d6af862     JA4 fingerprint
+```
+
+```toml
+[[detect.intel.lists]]
+name = "feodo"
+url = "https://feodotracker.abuse.ch/downloads/ipblocklist.txt"
+severity = "high"
+```
+
+- **What matches.** Addresses and networks are checked against the remote end of each new connection: addresses inside `$HOME_NET`, and local-only ones (`0.0.0.0/8`, link-local, CGNAT, multicast), never match, so bogon lists such as FireHOL level 1 are safe. Domains are checked against DNS queries, TLS and QUIC server names and HTTP `Host` headers; JA4 fingerprints against ClientHellos.
+- **Alerts.** `INTEL-IP`, `INTEL-DOMAIN` and `INTEL-JA4`, with the list's severity, tags `intel` and the list name, and `details.intel` giving the list, the indicator as listed and what matched it. Each host raises one alert per indicator per `alert_every_secs` (an hour).
+- **Updates.** A running `sensor` or `serve` downloads lists older than `refresh_secs` (6 hours), and reloads any list file that changed, checking once a minute. Copies are kept in `cache_dir`, so a restart works offline. `ids pcap` uses the cached copies.
+- **Commands.** `ids intel update` downloads every list now, `ids intel list` shows what each holds, and `ids intel lookup 203.0.113.7 bad.example` checks values against them.
+- **abuse.ch.** Feodo Tracker needs no key. Since 21 October 2026, URLhaus and ThreatFox exports need a free Auth-Key, which goes in the export URL; ids never prints a list's URL, but keep the config private.
+
 ## Configuration
 
 Every setting has a default, so no configuration file is required. `./ids.toml` is picked up automatically if present; otherwise pass `--config`.
@@ -236,6 +263,7 @@ The engine is single-threaded and uses packet timestamps rather than wall-clock 
 
 ## Limitations
 
+- **Threat intel is plain text only.** STIX/TAXII feeds and CSV or JSON exports are not read; convert them to one indicator per line.
 - **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
 - **No TCP stream reassembly.** Content and HTTP matching inspect individual segments, so a pattern split across two segments is missed.
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
@@ -267,7 +295,7 @@ Dependabot opens weekly grouped PRs for Cargo dependencies and GitHub Actions. T
 
 ### Fuzzing
 
-Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), `quic` (Initial packets, raw and properly encrypted), and `engine` (frames and log lines through every detector with the shipped rules). Seeds from the synthetic capture are in `fuzz/seeds/`.
+Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), `quic` (Initial packets, raw and properly encrypted), `engine` (frames and log lines through every detector with the shipped rules), and `intel` (threat-intel lists, which come from downloads). Seeds from the synthetic capture are in `fuzz/seeds/`.
 
 ```sh
 rustup toolchain install nightly && cargo install cargo-fuzz

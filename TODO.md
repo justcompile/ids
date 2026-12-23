@@ -17,7 +17,8 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 
 - [ ] **TCP stream reassembly** (L). Today content/HTTP rules see single segments, so split payloads evade them. Reassemble per flow with a byte cap per direction and run payload rules over the stream; this is the biggest evasion gap.
 - [x] **TLS metadata** (M). ClientHello SNI, ALPN and JA4 (reassembled when split across segments), a `tls: { sni, ja4, alpn }` rule section and three TLS rules. QUIC v1/v2 Initial packets are decrypted for the same fields. Alerts are named from the source's DNS lookups (`dst_name`), ECH is flagged, and NET-1073/1074 flag DNS over HTTPS, TLS and QUIC.
-- [ ] **Threat-intel lists** (M). Load IP/CIDR, domain and JA4 blocklists (plain text or STIX/TAXII feeds, refreshed on an interval) and match them in a dedicated detector.
+- [x] **Threat-intel lists** (M). IP/CIDR, domain and JA4 lists from files or HTTPS feeds, refreshed while running, matched by a dedicated detector (`INTEL-*` alerts); `ids intel update|list|lookup`.
+- [ ] **STIX/TAXII and CSV intel feeds** (M). Read TAXII 2.1 collections and abuse.ch's CSV/JSON exports directly, and URL indicators (match HTTP requests by host and path).
 - [ ] **More protocol parsers** (M each). SSH banners (client versions/tools), SMB (lateral movement, PsExec), SMTP, ICMP payload heuristics.
 - [ ] **Snort/Suricata rule import** (L). Translate the common subset (`content`, `pcre`, `flags`, `threshold`, ports/IPs) so community rule sets can be reused.
 - [ ] **Anomaly model improvements** (M). Time-of-day/day-of-week seasonality, extra metrics (DNS query volume, first-seen destinations, new listening ports), and per-host "never seen before" peer detection.

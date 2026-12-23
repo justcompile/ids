@@ -4,6 +4,7 @@
 
 use crate::anomaly::AnomalyDetector;
 use crate::behavior::*;
+use crate::intel::{IntelDetector, IntelFeed, IntelSet};
 use crate::rules::{PacketCtx, RuleSet, ThresholdTracker};
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
@@ -14,6 +15,7 @@ use ids_net::{AppLayer, FlowTable, Packet, Transport};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Statistics exposed to the dashboard and the CLI.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -26,6 +28,8 @@ pub struct EngineSnapshot {
     pub tls_hellos: u64,
     /// (client, address) pairs with a name from DNS.
     pub dns_names: usize,
+    /// Indicators loaded from threat-intel lists.
+    pub intel_indicators: usize,
     pub host_events: u64,
     pub flows_total: u64,
     pub flows_active: usize,
@@ -54,6 +58,7 @@ pub struct Engine {
     net: Vec<Box<dyn NetDetector>>,
     host: Vec<Box<dyn HostDetector>>,
     anomaly: Option<AnomalyDetector>,
+    intel: Option<IntelDetector>,
     stats: EngineSnapshot,
     talkers: HashMap<IpAddr, u64>,
     tls: HelloAssembler,
@@ -91,6 +96,7 @@ impl Engine {
         }
         let anomaly =
             if cfg.anomaly.enabled { Some(AnomalyDetector::new(cfg.anomaly.clone(), &cfg.vars)?) } else { None };
+        let intel = if cfg.intel.lists.is_empty() { None } else { Some(IntelDetector::new(&cfg.intel, &cfg.vars)?) };
         let stats =
             EngineSnapshot { rules_network: rules.net.len(), rules_host: rules.host.len(), ..Default::default() };
         Ok(Engine {
@@ -100,6 +106,7 @@ impl Engine {
             net,
             host,
             anomaly,
+            intel,
             stats,
             talkers: HashMap::new(),
             tls: HelloAssembler::new(),
@@ -183,6 +190,15 @@ impl Engine {
             det.on_packet(pkt, &flow, out);
             if out.len() > before {
                 *self.stats.alerts_by_detector.entry(det.name().into()).or_default() += (out.len() - before) as u64;
+            }
+        }
+
+        // Threat intel.
+        if let Some(intel) = &mut self.intel {
+            let before = out.len();
+            intel.on_packet(pkt, &flow, out);
+            if out.len() > before {
+                *self.stats.alerts_by_detector.entry("intel".into()).or_default() += (out.len() - before) as u64;
             }
         }
 
@@ -271,6 +287,9 @@ impl Engine {
         for d in &mut self.host {
             d.gc(now);
         }
+        if let Some(intel) = &mut self.intel {
+            intel.gc(now);
+        }
         self.thresholds.gc(now);
     }
 
@@ -290,6 +309,7 @@ impl Engine {
         s.flows_total = self.flows.total_flows;
         s.flows_active = self.flows.len();
         s.anomaly_hosts = self.anomaly.as_ref().map_or(0, |a| a.baseline().hosts.len());
+        s.intel_indicators = self.intel.as_ref().map_or(0, |i| i.set().len());
         let mut talkers: Vec<Talker> = self.talkers.iter().map(|(ip, b)| Talker { ip: *ip, bytes: *b }).collect();
         talkers.sort_by_key(|t| std::cmp::Reverse(t.bytes));
         talkers.truncate(10);
@@ -306,6 +326,20 @@ impl Engine {
         if self.anomaly.is_some() {
             v.push("anomaly");
         }
+        if self.intel.is_some() {
+            v.push("intel");
+        }
         v
+    }
+
+    /// Where a refresher hands this engine new threat-intel lists (see
+    /// [`crate::intel::spawn_refresher`]); `None` when none are configured.
+    pub fn intel_feed(&self) -> Option<Arc<IntelFeed>> {
+        self.intel.as_ref().map(IntelDetector::feed)
+    }
+
+    /// The loaded threat-intel lists, if any are configured.
+    pub fn intel(&self) -> Option<&IntelSet> {
+        self.intel.as_ref().map(IntelDetector::set)
     }
 }

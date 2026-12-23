@@ -113,6 +113,7 @@ pub struct DetectConfig {
     pub host_auth: HostAuthConfig,
     pub file_integrity: FileIntegrityDetectConfig,
     pub anomaly: AnomalyConfig,
+    pub intel: IntelConfig,
     /// Seconds of inactivity after which a flow is expired.
     pub flow_timeout_secs: u64,
     /// Upper bound on tracked flows (oldest are evicted beyond this).
@@ -134,6 +135,7 @@ impl Default for DetectConfig {
             host_auth: Default::default(),
             file_integrity: Default::default(),
             anomaly: Default::default(),
+            intel: Default::default(),
             flow_timeout_secs: 120,
             max_flows: 200_000,
         }
@@ -231,6 +233,51 @@ impl Default for DnsTunnelConfig {
             ignore_suffixes: vec!["in-addr.arpa".into(), "ip6.arpa".into(), "local".into(), "invalid".into()],
         }
     }
+}
+
+/// Threat-intelligence lists: known-bad addresses, networks, domains and
+/// JA4 fingerprints, matched against traffic.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IntelConfig {
+    /// Where downloaded lists are kept, so they survive restarts.
+    pub cache_dir: PathBuf,
+    /// Downloaded lists are fetched again when their copy is this old.
+    /// (Local files are re-read whenever they change.)
+    pub refresh_secs: u64,
+    /// A host raises at most one alert per indicator in this many seconds.
+    pub alert_every_secs: u64,
+    pub lists: Vec<IntelListConfig>,
+}
+
+impl Default for IntelConfig {
+    fn default() -> Self {
+        IntelConfig {
+            cache_dir: PathBuf::from("intel-cache"),
+            refresh_secs: 6 * 3600,
+            alert_every_secs: 3600,
+            lists: Vec::new(),
+        }
+    }
+}
+
+/// One list: a local file (`path`) or an HTTPS download (`url`), one
+/// indicator per line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntelListConfig {
+    /// Shown in alerts and tags.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default = "high")]
+    pub severity: Severity,
+}
+
+fn high() -> Severity {
+    Severity::High
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

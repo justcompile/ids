@@ -116,6 +116,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RulesCmd,
     },
+    /// Download, list or search threat-intel lists ([detect.intel]).
+    Intel {
+        #[command(subcommand)]
+        cmd: IntelCmd,
+    },
     /// List capture interfaces.
     Interfaces,
     /// Write a synthetic capture with labelled attacks (for demos and testing).
@@ -132,6 +137,20 @@ enum Cmd {
     },
     /// Print the effective configuration as TOML.
     Config,
+}
+
+#[derive(Subcommand)]
+enum IntelCmd {
+    /// Download every list with a url now (a running sensor does this
+    /// itself every refresh_secs).
+    Update,
+    /// Show how many indicators each list holds.
+    List,
+    /// Check addresses, domains or JA4 fingerprints against the lists.
+    Lookup {
+        #[arg(required = true)]
+        values: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -241,6 +260,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             cmd_serve(&cfg, explicit_rules, ServeOpts { sensor, agent, replay, replay_speed, quiet })
         }
         Cmd::Rules { cmd } => cmd_rules(&cfg, cmd),
+        Cmd::Intel { cmd } => cmd_intel(&cfg, cmd),
         Cmd::Interfaces => cmd_interfaces(),
         Cmd::Synth { out, minutes, benign, seed } => {
             let now = chrono::Utc::now().timestamp() as f64;
@@ -457,6 +477,9 @@ fn wait_for_stop() {
 fn cmd_sensor(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
     install_ctrlc(None)?;
     let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
+    if let Some(feed) = engine.intel_feed() {
+        ids_detect::intel::spawn_refresher(cfg.detect.intel.clone(), feed);
+    }
     let sinks = pipeline::sinks(cfg, SinkOptions { console: true, alert_log: true, role: "sensor", extra: vec![] })?;
     let drops = Arc::new(AtomicU64::new(0));
     let (tx, rx) = bounded(65_536);
@@ -586,6 +609,9 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, opts: ServeOpts) -> anyhow::Res
     if !roles.is_empty() {
         let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
         tracing::info!("detectors: {}", engine.active_detectors().join(", "));
+        if let Some(feed) = engine.intel_feed() {
+            ids_detect::intel::spawn_refresher(cfg.detect.intel.clone(), feed);
+        }
         let server_sink: Arc<dyn AlertSink> = Arc::new(ids_server::ServerSink(state.clone()));
         let sinks = pipeline::sinks(
             cfg,
@@ -639,6 +665,72 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, opts: ServeOpts) -> anyhow::Res
 }
 
 // -------------------------------------------------------------------- misc
+
+fn cmd_intel(cfg: &Config, cmd: IntelCmd) -> anyhow::Result<()> {
+    use ids_detect::intel;
+    let icfg = &cfg.detect.intel;
+    intel::validate(icfg)?;
+    anyhow::ensure!(
+        !icfg.lists.is_empty(),
+        "no threat-intel lists configured (add [[detect.intel.lists]] to the config)"
+    );
+    match cmd {
+        IntelCmd::Update => {
+            let mut failed = 0;
+            for d in intel::update(icfg, true) {
+                match d.result {
+                    Ok(n) => println!("{:<20} {} indicators", d.name, n.unwrap_or(0)),
+                    Err(e) => {
+                        failed += 1;
+                        println!("{:<20} failed: {e:#}", d.name);
+                    }
+                }
+            }
+            anyhow::ensure!(failed == 0, "{failed} list(s) failed to download");
+        }
+        IntelCmd::List => {
+            println!(
+                "{:<20} {:<9} {:>9} {:>9} {:>9} {:>6} {:>8}",
+                "LIST", "SEVERITY", "ADDRESSES", "NETWORKS", "DOMAINS", "JA4", "SKIPPED"
+            );
+            for l in intel::load(icfg).lists() {
+                print!(
+                    "{:<20} {:<9} {:>9} {:>9} {:>9} {:>6} {:>8}",
+                    l.name,
+                    l.severity.as_str(),
+                    l.addresses,
+                    l.networks,
+                    l.domains,
+                    l.ja4,
+                    l.skipped
+                );
+                match &l.error {
+                    Some(e) => println!("   {e}"),
+                    None => println!(),
+                }
+            }
+        }
+        IntelCmd::Lookup { values } => {
+            let set = intel::load(icfg);
+            let mut found = 0;
+            for v in &values {
+                match set.lookup(v) {
+                    Some(h) => {
+                        found += 1;
+                        let l = &set.lists()[h.list];
+                        println!("{v}: {} {} on {} ({})", h.kind, h.indicator, l.name, l.severity.as_str());
+                    }
+                    None => println!("{v}: not listed"),
+                }
+            }
+            // Like grep: success only when something matched.
+            if found == 0 {
+                std::process::exit(1);
+            }
+        }
+    }
+    Ok(())
+}
 
 fn cmd_rules(cfg: &Config, cmd: RulesCmd) -> anyhow::Result<()> {
     let set = ids_detect::load_rules(&cfg.general.rules, &cfg.detect.vars)?;

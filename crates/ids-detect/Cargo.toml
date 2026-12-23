@@ -17,6 +17,7 @@ regex.workspace = true
 memchr.workspace = true
 ipnet.workspace = true
 tracing.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -13,3 +13,6 @@ anomaly-baseline.json
 ids.toml
 # Fuzzing seeds include small captures.
 !fuzz/seeds/**
+
+# Downloaded threat-intel lists ([detect.intel] cache_dir).
+intel-cache/

@@ -10,11 +10,15 @@
 //! * **Anomaly** ([`anomaly`]) – per-host EWMA baselines of traffic volume and
 //!   fan-out, flagging large z-score deviations.
 //!
+//! Alongside them, [`intel`] matches known-bad addresses, domains and JA4
+//! fingerprints from threat-intelligence lists.
+//!
 //! [`Engine`] wires them together and keeps statistics.
 
 pub mod anomaly;
 pub mod behavior;
 pub mod engine;
+pub mod intel;
 pub mod rules;
 pub mod window;
 
