@@ -7,7 +7,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::{Block, PcapNgReader};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -29,15 +29,24 @@ fn dur_to_ts(d: Duration) -> DateTime<Utc> {
 
 /// Reads every packet of a pcap or pcapng file, calling `f` for each decoded
 /// IP packet. Returning `false` from `f` stops reading early.
-pub fn read_file(path: &Path, mut f: impl FnMut(Packet) -> bool) -> anyhow::Result<CaptureStats> {
-    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic).context("reading capture file magic")?;
-    file.seek(SeekFrom::Start(0))?;
-    let reader = BufReader::with_capacity(1 << 20, file);
+pub fn read_file(path: &Path, f: impl FnMut(Packet) -> bool) -> anyhow::Result<CaptureStats> {
+    let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    read_capture(BufReader::with_capacity(1 << 20, file), f)
+}
+
+/// Like [`read_file`], from any reader holding a pcap or pcapng capture.
+pub fn read_capture<R: Read>(
+    mut reader: BufReader<R>,
+    mut f: impl FnMut(Packet) -> bool,
+) -> anyhow::Result<CaptureStats> {
+    let buf = reader.fill_buf().context("reading capture file magic")?;
+    if buf.len() < 4 {
+        bail!("not a capture file: too short");
+    }
+    let pcapng = buf[..4] == [0x0A, 0x0D, 0x0D, 0x0A];
     let mut stats = CaptureStats::default();
 
-    if magic == [0x0A, 0x0D, 0x0D, 0x0A] {
+    if pcapng {
         let mut ng = PcapNgReader::new(reader).context("reading pcapng header")?;
         while let Some(block) = ng.next_block() {
             // `state` holds the current section's interfaces, which is what
@@ -273,16 +282,35 @@ mod tests {
     }
 
     fn read_bytes(bytes: &[u8]) -> (CaptureStats, Vec<i64>) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("t.cap");
-        std::fs::write(&path, bytes).unwrap();
         let mut ts = Vec::new();
-        let stats = read_file(&path, |p| {
+        let stats = read_capture(BufReader::new(bytes), |p| {
             ts.push(p.ts.timestamp_micros());
             true
         })
         .unwrap();
         (stats, ts)
+    }
+
+    #[test]
+    fn short_or_foreign_input_is_an_error() {
+        for bytes in [&b""[..], b"\x0a\x0d", b"GET / HTTP/1.1\r\n\r\n........................"] {
+            assert!(read_capture(BufReader::new(bytes), |_| true).is_err(), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn reads_files_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.pcap");
+        let frames = sample_frames();
+        let mut w = pcap_file::pcap::PcapWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
+        for (_, f) in &frames {
+            w.write_packet(&pcap_file::pcap::PcapPacket::new(Duration::from_secs(1), f.len() as u32, f).unwrap())
+                .unwrap();
+        }
+        drop(w);
+        assert_eq!(read_file(&path, |_| true).unwrap().decoded, frames.len() as u64);
+        assert!(read_file(&dir.path().join("missing.pcap"), |_| true).is_err());
     }
 
     #[test]

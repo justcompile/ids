@@ -258,10 +258,23 @@ Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live cap
 | Workflow | Runs on | What it does |
 |---|---|---|
 | `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, and a build plus smoke test without libpcap |
+| `fuzz.yml` | changes to `crates/`, `fuzz/` or `rules/`, Sundays | Every fuzz target for 1 minute (10 on Sundays); crashing inputs are uploaded as an artifact |
 | `security.yml` | dependency changes, Mondays | `cargo audit` against the RustSec advisory database |
 | `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64, Linux arm64 and macOS arm64 archives with checksums, publishes a GitHub release |
 
 Dependabot opens weekly grouped PRs for Cargo dependencies and GitHub Actions. To cut a release, bump `version` in `Cargo.toml`, then `git tag v0.2.0 && git push --tags`.
+
+### Fuzzing
+
+Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), and `engine` (frames and log lines through every detector with the shipped rules). Seeds from the synthetic capture are in `fuzz/seeds/`.
+
+```sh
+rustup toolchain install nightly && cargo install cargo-fuzz
+make fuzz TARGET=tls FUZZ_SECS=300   # one target
+make fuzz-all                        # every target, 60 s each
+```
+
+A crash leaves the input in `fuzz/artifacts/<target>/`. Reproduce it with `cd fuzz && cargo +nightly fuzz run --target $(rustc -vV | sed -n 's/^host: //p') <target> <file>`, then add it as a unit test next to the parser before fixing.
 
 Planned work is tracked in [TODO.md](TODO.md).
 

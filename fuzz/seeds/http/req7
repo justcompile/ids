@@ -1,0 +1,4 @@
+GET /.env HTTP/1.1
+Host: 10.0.0.10
+User-Agent: Nikto/2.5.0
+

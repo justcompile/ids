@@ -8,6 +8,13 @@ updates:
       # One PR for routine bumps; majors still arrive individually.
       cargo-minor-patch:
         update-types: [minor, patch]
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+    groups:
+      fuzz:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
