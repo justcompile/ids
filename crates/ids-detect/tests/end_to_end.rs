@@ -71,6 +71,8 @@ fn every_attack_scenario_is_detected() {
     // Spot-check attribution.
     let find = |id: &str| alerts.iter().find(|a| a.rule_id == id).unwrap();
     assert_eq!(find("BHV-BEACON").src_ip.unwrap().to_string(), "10.0.0.25");
+    // Named from the C2's DNS lookup at the start of the capture.
+    assert_eq!(find("BHV-BEACON").dst_name.as_deref(), Some("telemetry.cdn-sync.example"));
     assert_eq!(find("BHV-PORTSCAN").src_ip.unwrap().to_string(), "10.0.0.66");
     assert_eq!(find("BHV-BRUTEFORCE").dst_port, Some(22));
     assert_eq!(find("ANOM-BYTES-OUT").src_ip.unwrap().to_string(), "10.0.0.27");
@@ -159,4 +161,81 @@ fn mining_pool_lookups_but_not_other_pools() {
         "rvn-pool.example.net",
     ];
     assert_eq!(dns_alerts(&mining).len(), mining.len(), "{:?}", dns_alerts(&mining));
+}
+
+fn tls_hello(t: f64, src: &str, dst: &str, hello: Vec<u8>) -> Packet {
+    let ids_net::tls::Parsed::Hello(h) = ids_net::tls::parse_client_hello(&hello) else { panic!("test hello parses") };
+    Packet {
+        ts: ids_core::util::secs_to_ts(1_700_000_000.0 + t),
+        src_ip: src.parse().unwrap(),
+        dst_ip: dst.parse().unwrap(),
+        transport: Transport::Tcp,
+        src_port: 50_000 + t as u16,
+        dst_port: 443,
+        tcp_flags: TcpFlags(TcpFlags::ACK | TcpFlags::PSH),
+        tcp_seq: 1,
+        ttl: 64,
+        wire_len: 54 + hello.len(),
+        payload: hello,
+        payload_missing: 0,
+        app: AppLayer::Tls(h),
+    }
+}
+
+fn dns_answer(t: f64, client: &str, name: &str, addr: &str) -> Packet {
+    let q = ids_net::dns::build_query(9, name, 1);
+    let payload = ids_net::dns::build_response(&q, None, &[addr.parse().unwrap()], 60);
+    Packet {
+        ts: ids_core::util::secs_to_ts(1_700_000_000.0 + t),
+        src_ip: "192.168.1.1".parse().unwrap(),
+        dst_ip: client.parse().unwrap(),
+        transport: Transport::Udp,
+        src_port: 53,
+        dst_port: 40_000,
+        tcp_flags: TcpFlags::default(),
+        tcp_seq: 0,
+        ttl: 64,
+        wire_len: 42 + payload.len(),
+        app: AppLayer::Dns(ids_net::dns::parse(&payload).unwrap()),
+        payload,
+        payload_missing: 0,
+    }
+}
+
+#[test]
+fn encrypted_dns_is_flagged_and_alerts_name_their_destination() {
+    let cfg = DetectConfig::default();
+    let mut engine = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).unwrap();
+    let mut out = Vec::new();
+    let hello = |sni| ids_net::tls::build_client_hello(Some(sni), &[b"h2"], 0);
+    // DNS over HTTPS, looked up first, so the alert names it from DNS too.
+    engine.process_packet(&dns_answer(0.0, "192.168.1.20", "dns.google", "8.8.8.8"), &mut out);
+    engine.process_packet(&tls_hello(1.0, "192.168.1.20", "8.8.8.8", hello("dns.google")), &mut out);
+    engine.process_packet(
+        &tls_hello(2.0, "192.168.1.21", "104.16.248.249", hello("mozilla.cloudflare-dns.com")),
+        &mut out,
+    );
+    // Ordinary sites with similar names.
+    for (i, sni) in ["www.google.com", "dns.google.example.com", "cloudflare-dns.com.evil.example"].iter().enumerate() {
+        engine.process_packet(&tls_hello(3.0 + i as f64, "192.168.1.22", "93.184.216.34", hello(sni)), &mut out);
+    }
+    // DNS over TLS.
+    let mut dot = tls_hello(10.0, "192.168.1.23", "9.9.9.9", hello("dns.quad9.net"));
+    dot.dst_port = 853;
+    engine.process_packet(&dot, &mut out);
+
+    let got: Vec<String> = out
+        .iter()
+        .map(|a| format!("{} {} {}", a.rule_id, a.src_ip.unwrap(), a.dst_name.as_deref().unwrap_or("-")))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            "NET-1073 192.168.1.20 dns.google",
+            "NET-1073 192.168.1.21 -",
+            "NET-1073 192.168.1.23 -",
+            "NET-1074 192.168.1.23 -"
+        ]
+    );
+    assert!(out[0].summary().ends_with("192.168.1.20:50001 -> 8.8.8.8:443 (dns.google) [tcp]"), "{}", out[0].summary());
 }

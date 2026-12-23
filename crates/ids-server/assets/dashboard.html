@@ -391,7 +391,7 @@ function matches(a) {
   if (f.sensor && a.sensor !== f.sensor) return false;
   const q = f.q.trim().toLowerCase();
   if (q) {
-    const hay = [a.rule_id, a.title, a.description, a.src_ip, a.dst_ip, ...(a.tags || [])].filter(Boolean).join("\n").toLowerCase();
+    const hay = [a.rule_id, a.title, a.description, a.src_ip, a.dst_ip, a.dst_name, ...(a.tags || [])].filter(Boolean).join("\n").toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
@@ -585,7 +585,8 @@ function alertRow(a, fresh) {
     el("td", { class: "mono", text: a.rule_id, title: `${a.kind} · ${a.source}` }),
     el("td", { text: a.title, title: a.description || a.title }),
     el("td", { class: "mono hide-sm", text: endpoint(a.src_ip, a.src_port) }),
-    el("td", { class: "mono hide-sm", text: endpoint(a.dst_ip, a.dst_port) }),
+    // The name from DNS when known (address on hover); the address otherwise.
+    el("td", { class: "mono hide-sm", text: a.dst_name || endpoint(a.dst_ip, a.dst_port), title: a.dst_name ? endpoint(a.dst_ip, a.dst_port) : null }),
     el("td", { class: "hide-sm", text: a.sensor || "–" }));
   tr.addEventListener("click", () => openDrawer(a));
   tr.addEventListener("keydown", (e) => { if (e.key === "Enter") openDrawer(a); });
@@ -635,6 +636,7 @@ function openDrawer(a) {
   add("Sensor", a.sensor);
   add("Source", a.src_ip ? el("span", { class: "mono", text: endpoint(a.src_ip, a.src_port) }) : null);
   add("Destination", a.dst_ip ? el("span", { class: "mono", text: endpoint(a.dst_ip, a.dst_port) }) : null);
+  add("Destination name", a.dst_name ? el("span", { class: "mono", text: a.dst_name, title: "Looked up in DNS by the source" }) : null);
   add("Protocol", a.proto);
   add("Tags", (a.tags || []).length ? el("span", {}, ...a.tags.map((t) => el("span", { class: "pill", style: "margin-right:4px", text: t }))) : null);
   add("Description", a.description);

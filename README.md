@@ -10,11 +10,11 @@ Three detection methods run over the same event stream:
 
 | Method | What it catches |
 |---|---|
-| **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP, DNS and TLS fields (server name and JA4 fingerprint, from TLS over TCP and from QUIC/HTTP/3), or host event fields. 45 rules ship in `rules/`. |
+| **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP, DNS and TLS fields (server name and JA4 fingerprint, from TLS over TCP and from QUIC/HTTP/3), or host event fields. 47 rules ship in `rules/`. |
 | **Behaviour** | Port scans and host sweeps, SYN floods, brute force, DNS tunnelling, C2 beaconing, authentication failure bursts ("success after failures"), file integrity and persistence changes. |
 | **Anomaly** | Per-host EWMA baselines of outbound bytes, packets, connections and fan-out; flags large z-score deviations. The baseline can be learned from a capture and saved. |
 
-Alerts are EVE-style JSON lines, so you can ship them to Loki, Elastic, Splunk or any SIEM, and they stream live to the dashboard.
+Alerts are EVE-style JSON lines, so you can ship them to Loki, Elastic, Splunk or any SIEM, and they stream live to the dashboard. When the source looked the destination up in DNS, alerts carry the name as `dst_name`, so a beacon to a bare address still says which domain it belongs to.
 
 ![dashboard](docs/dashboard.png)
 
@@ -137,7 +137,7 @@ The network match keys are:
 - `regex`, `min_payload`, `max_payload`
 - `http`: `method`, `uri`, `host`, `user_agent`, `header`
 - `dns`: `query`, `qtype`
-- `tls`: `sni`, `ja4`, `alpn`, matched against the TLS ClientHello on any TCP port (including ones split over several segments) and in QUIC Initial packets on any UDP port. QUIC fingerprints start with `q`, so `ja4: '^q'` matches only HTTP/3 and other QUIC connections
+- `tls`: `sni`, `ja4`, `alpn`, matched against the TLS ClientHello on any TCP port (including ones split over several segments) and in QUIC Initial packets on any UDP port. QUIC fingerprints start with `q`, so `ja4: '^q'` matches only HTTP/3 and other QUIC connections. `ech: true` matches ClientHellos offering Encrypted Client Hello
 
 The full reference is at the top of [`rules/network.yaml`](rules/network.yaml) and [`rules/host.yaml`](rules/host.yaml).
 
@@ -238,7 +238,7 @@ The engine is single-threaded and uses packet timestamps rather than wall-clock 
 
 - **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
 - **No TCP stream reassembly.** Content and HTTP matching inspect individual segments, so a pattern split across two segments is missed.
-- **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name; ids then sees the outer, public name.
+- **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
 - **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
 

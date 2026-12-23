@@ -279,5 +279,21 @@ fn tls_section() {
     );
     rules("- { id: X, title: x, network: { proto: udp, tls: { sni: a } } }");
     assert!(rule_err("- { id: X, title: x, network: { tls: { sni: '(' } } }").contains("tls.sni"));
+
+    let ech = rules("- { id: ECH, title: ech, network: { tls: { ech: true } } }");
+    let with_ech = |ech_on: bool| {
+        let payload = if ech_on {
+            ids_net::tls::build_ech_client_hello(Some("cloudflare-ech.com"), &[b"h2"], 0)
+        } else {
+            ids_net::tls::build_client_hello(Some("cloudflare-ech.com"), &[b"h2"], 0)
+        };
+        let mut p = tcp("10.0.0.5", 50000, "203.0.113.9", 443, TcpFlags::ACK | TcpFlags::PSH, &payload);
+        let ids_net::tls::Parsed::Hello(h) = ids_net::tls::parse_client_hello(&payload) else { panic!() };
+        p.app = AppLayer::Tls(h);
+        p
+    };
+    assert_eq!(matches(&ech, &with_ech(true)), vec!["ECH"]);
+    assert!(matches(&ech, &with_ech(false)).is_empty());
+    assert_eq!(ech.net[0].alert(&with_ech(true)).details["tls"]["ech"], true);
     assert!(rule_err("- { id: X, title: x, network: { tls: { cert: a } } }").contains("unknown field"));
 }
