@@ -11,3 +11,5 @@ anomaly-baseline.json
 
 # local configuration (copy config/ids.example.toml)
 ids.toml
+# Fuzzing seeds include small captures.
+!fuzz/seeds/**
