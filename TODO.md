@@ -11,12 +11,12 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [x] **Linux arm64 release builds** (S). `release.yml` builds `aarch64-unknown-linux-gnu` on the free `ubuntu-24.04-arm` runner now that the repository is public.
 - [x] **Fuzz the parsers** (M). `cargo-fuzz` targets in `fuzz/` for the capture reader, decoder, DNS, HTTP, TLS, QUIC, the ClientHello buffer and the whole engine; `make fuzz`, and a CI job (1 minute per target on PRs, 10 weekly).
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
-- [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets).
+- [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets, the DNS name cache).
 
 ## 2. Detection coverage
 
 - [ ] **TCP stream reassembly** (L). Today content/HTTP rules see single segments, so split payloads evade them. Reassemble per flow with a byte cap per direction and run payload rules over the stream; this is the biggest evasion gap.
-- [x] **TLS metadata** (M). ClientHello SNI, ALPN and JA4 (reassembled when split across segments), a `tls: { sni, ja4, alpn }` rule section and three TLS rules. QUIC v1/v2 Initial packets are decrypted for the same fields.
+- [x] **TLS metadata** (M). ClientHello SNI, ALPN and JA4 (reassembled when split across segments), a `tls: { sni, ja4, alpn }` rule section and three TLS rules. QUIC v1/v2 Initial packets are decrypted for the same fields. Alerts are named from the source's DNS lookups (`dst_name`), ECH is flagged, and NET-1073/1074 flag DNS over HTTPS, TLS and QUIC.
 - [ ] **Threat-intel lists** (M). Load IP/CIDR, domain and JA4 blocklists (plain text or STIX/TAXII feeds, refreshed on an interval) and match them in a dedicated detector.
 - [ ] **More protocol parsers** (M each). SSH banners (client versions/tools), SMB (lateral movement, PsExec), SMTP, ICMP payload heuristics.
 - [ ] **Snort/Suricata rule import** (L). Translate the common subset (`content`, `pcre`, `flags`, `threshold`, ports/IPs) so community rule sets can be reused.

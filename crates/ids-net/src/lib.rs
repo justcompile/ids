@@ -7,6 +7,7 @@ pub mod decode;
 pub mod dns;
 pub mod flow;
 pub mod http;
+pub mod names;
 pub mod packet;
 pub mod quic;
 pub mod synth;

@@ -17,7 +17,7 @@
 #   http:      { method, uri, host, user_agent, header }   (regexes, method exact)
 #   dns:       { query: regex, qtype: TXT | [ANY, AXFR] }
 #   tls:       { sni, ja4, alpn }   (regexes over the ClientHello: TLS on any TCP port,
-#              QUIC on any UDP port; ja4 '^q' = QUIC;
+#              QUIC on any UDP port; ja4 '^q' = QUIC; ech: true|false;
 #              ja4 '^t..i' = no server name, '^t1[01]' = TLS 1.1 or older)
 #
 # threshold: { count: N, seconds: S, track: by_src|by_dst|by_rule, type: threshold|limit }
@@ -240,6 +240,27 @@ rules:
     description: Modern clients offer TLS 1.2 or 1.3; old malware and embedded devices often do not.
     network:
       tls: { ja4: '^t(1[01]|s[23])' }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  # ------------------------------------------------------- encrypted DNS
+  # Lookups that bypass the local resolver hide names from this sensor (no
+  # dst_name on later alerts) and from DNS-based filtering. Browsers do it
+  # when "secure DNS" is on; so does malware that wants to avoid DNS logs.
+  - id: NET-1073
+    title: DNS over HTTPS to a public resolver
+    severity: low
+    tags: [dns, evasion]
+    description: Browsers with secure DNS turned on do this too; disable it by policy if local DNS must see every lookup.
+    network:
+      tls: { sni: '^(dns(64)?\.google(\.com)?|((mozilla|chrome|security|family|1dot1dot1dot1)\.)?cloudflare-dns\.com|one\.one\.one\.one|dns(9|1[0-2])?\.quad9\.net|doh(\.familyshield)?\.opendns\.com|([a-z]+\.)?adguard-dns\.com|dns\.adguard\.com|([a-z0-9-]+\.)?dns\.nextdns\.io|doh\.cleanbrowsing\.org|(dns|doh)\.mullvad\.net|(dns|freedns)\.controld\.com|doh\.dns\.sb|dns\.alidns\.com|doh\.pub)$' }
+    threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
+
+  - id: NET-1074
+    title: DNS over TLS or QUIC (port 853)
+    severity: low
+    tags: [dns, evasion]
+    description: Android "Private DNS" and some resolvers' apps use this.
+    network: { dst_port: 853, dst_ip: $EXTERNAL_NET }
     threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
 
   # ------------------------------------------------------- post-exploitation

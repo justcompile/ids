@@ -28,6 +28,7 @@ const EXT_SNI: u16 = 0x0000;
 const EXT_ALPN: u16 = 0x0010;
 const EXT_SIG_ALGS: u16 = 0x000d;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002b;
+const EXT_ECH: u16 = 0xfe0d;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClientHello {
@@ -38,6 +39,11 @@ pub struct ClientHello {
     /// Offered application protocols, e.g. `h2`, `http/1.1`.
     pub alpn: Vec<String>,
     pub ja4: String,
+    /// Offers Encrypted Client Hello. The real server name is then encrypted
+    /// and `sni` is the provider's public name. Chrome also sends a decoy
+    /// ("GREASE") ECH extension on most connections, so this alone does not
+    /// mean the name is hidden.
+    pub ech: bool,
 }
 
 impl ClientHello {
@@ -174,6 +180,7 @@ fn parse_body(body: &[u8], proto: char) -> Option<ClientHello> {
     let mut alpn_raw: Vec<&[u8]> = Vec::new();
     let mut sig_algs = Vec::new();
     let mut versions = Vec::new();
+    let mut ech = false;
     if !r.0.is_empty() {
         let mut exts = r.vec16()?;
         while !exts.0.is_empty() {
@@ -205,6 +212,7 @@ fn parse_body(body: &[u8], proto: char) -> Option<ClientHello> {
                 EXT_SUPPORTED_VERSIONS => {
                     versions = data.vec8()?.u16s()?.into_iter().filter(|v| !is_grease(*v)).collect()
                 }
+                EXT_ECH => ech = true,
                 _ => {}
             }
         }
@@ -216,6 +224,7 @@ fn parse_body(body: &[u8], proto: char) -> Option<ClientHello> {
         sni,
         alpn: alpn_raw.iter().map(|a| String::from_utf8_lossy(a).into_owned()).collect(),
         ja4,
+        ech,
     })
 }
 
@@ -354,6 +363,16 @@ impl HelloAssembler {
 /// `padding` adds a padding extension of that many bytes (browsers pad, and
 /// post-quantum key shares make real ones 1.5-2 KiB).
 pub fn build_client_hello(sni: Option<&str>, alpn: &[&[u8]], padding: usize) -> Vec<u8> {
+    build_hello(sni, alpn, padding, false)
+}
+
+/// Like [`build_client_hello`], with an Encrypted Client Hello extension;
+/// `sni` is then the outer, public name.
+pub fn build_ech_client_hello(sni: Option<&str>, alpn: &[&[u8]], padding: usize) -> Vec<u8> {
+    build_hello(sni, alpn, padding, true)
+}
+
+fn build_hello(sni: Option<&str>, alpn: &[&[u8]], padding: usize, ech: bool) -> Vec<u8> {
     let ciphers = [0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0xc013, 0xc014, 0x009c];
     let mut exts = Vec::new();
     if let Some(name) = sni {
@@ -366,6 +385,15 @@ pub fn build_client_hello(sni: Option<&str>, alpn: &[&[u8]], padding: usize) -> 
     }
     exts.push((EXT_SUPPORTED_VERSIONS, u16_list(1, &[0x0304, 0x0303])));
     exts.push((0x0033, vec![0, 0])); // key_share (empty list)
+    if ech {
+        // ECHClientHello (outer): HKDF-SHA256, AES-128-GCM, config 7, a
+        // 32-byte encapsulated key and an encrypted inner ClientHello.
+        let mut e = vec![0, 0x00, 0x01, 0x00, 0x01, 7, 0, 32];
+        e.extend([0x5a; 32]);
+        e.extend(200u16.to_be_bytes());
+        e.extend([0xa5; 200]);
+        exts.push((EXT_ECH, e));
+    }
     if padding > 0 {
         exts.push((0x0015, vec![0; padding]));
     }
@@ -466,6 +494,19 @@ mod tests {
         assert_eq!(h.sni.as_deref(), Some("www.example.com"));
         assert_eq!(h.alpn, ["h2", "http/1.1"]);
         assert_eq!(h.version_name(), "1.3");
+    }
+
+    #[test]
+    fn detects_encrypted_client_hello() {
+        let plain = parse_client_hello(&build_client_hello(Some("a.example"), &[b"h2"], 0));
+        let ech = parse_client_hello(&build_ech_client_hello(Some("cloudflare-ech.com"), &[b"h2"], 0));
+        let (Parsed::Hello(plain), Parsed::Hello(ech)) = (plain, ech) else { panic!() };
+        assert!(!plain.ech);
+        assert!(ech.ech);
+        assert_eq!(ech.sni.as_deref(), Some("cloudflare-ech.com"));
+        // The extension counts towards JA4 like any other.
+        assert_eq!(&plain.ja4[6..8], "06");
+        assert_eq!(&ech.ja4[6..8], "07");
     }
 
     #[test]

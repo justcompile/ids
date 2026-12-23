@@ -7,6 +7,7 @@ use crate::behavior::*;
 use crate::rules::{PacketCtx, RuleSet, ThresholdTracker};
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
+use ids_net::names::NameCache;
 use ids_net::quic::InitialAssembler;
 use ids_net::tls::HelloAssembler;
 use ids_net::{AppLayer, FlowTable, Packet, Transport};
@@ -23,6 +24,8 @@ pub struct EngineSnapshot {
     pub dns_queries: u64,
     pub http_requests: u64,
     pub tls_hellos: u64,
+    /// (client, address) pairs with a name from DNS.
+    pub dns_names: usize,
     pub host_events: u64,
     pub flows_total: u64,
     pub flows_active: usize,
@@ -55,6 +58,7 @@ pub struct Engine {
     talkers: HashMap<IpAddr, u64>,
     tls: HelloAssembler,
     quic: InitialAssembler,
+    names: NameCache,
     last_expire: f64,
     last_gc: f64,
     last_ts: f64,
@@ -100,6 +104,7 @@ impl Engine {
             talkers: HashMap::new(),
             tls: HelloAssembler::new(),
             quic: InitialAssembler::new(),
+            names: NameCache::new(),
             last_expire: 0.0,
             last_gc: 0.0,
             last_ts: 0.0,
@@ -132,6 +137,7 @@ impl Engine {
         };
         let start = out.len();
         let now = pkt.ts_secs();
+        self.names.on_packet(pkt);
         self.last_ts = self.last_ts.max(now);
         self.stats.packets += 1;
         self.stats.bytes += pkt.wire_len as u64;
@@ -194,6 +200,13 @@ impl Engine {
             self.flows.expire(now);
         }
         self.maybe_gc(now);
+        // Name the destination from the source's DNS lookups.
+        for a in &mut out[start..] {
+            if let (None, Some(src), Some(dst)) = (&a.dst_name, a.src_ip, a.dst_ip) {
+                a.dst_name = self.names.lookup(src, dst, now).map(str::to_string);
+            }
+        }
+        self.stats.dns_names = self.names.len();
         self.stats.alerts += (out.len() - start) as u64;
     }
 

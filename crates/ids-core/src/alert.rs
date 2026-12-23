@@ -116,6 +116,9 @@ pub struct Alert {
     pub dst_ip: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_port: Option<u16>,
+    /// The name the source looked up in DNS to reach `dst_ip`, when seen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proto: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -151,6 +154,7 @@ impl Alert {
             src_port: None,
             dst_ip: None,
             dst_port: None,
+            dst_name: None,
             proto: None,
             tags: Vec::new(),
             details: serde_json::Value::Null,
@@ -216,6 +220,9 @@ impl Alert {
         match (self.src_ip, self.dst_ip) {
             (Some(src), Some(dst)) => {
                 s.push_str(&format!(" {} -> {}", fmt_endpoint(src, self.src_port), fmt_endpoint(dst, self.dst_port)));
+                if let Some(name) = &self.dst_name {
+                    s.push_str(&format!(" ({name})"));
+                }
             }
             (Some(src), None) => s.push_str(&format!(" from {}", fmt_endpoint(src, self.src_port))),
             (None, Some(dst)) => s.push_str(&format!(" to {}", fmt_endpoint(dst, self.dst_port))),

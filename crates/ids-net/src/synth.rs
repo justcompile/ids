@@ -11,7 +11,7 @@ use pcap_file::pcap::{PcapPacket, PcapWriter};
 use serde::Serialize;
 use std::fs::File;
 use std::io::BufWriter;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::time::Duration;
 
@@ -217,14 +217,38 @@ impl Gen {
         self.frames.push((t, udp_frame(c.0, c.1, s.0, s.1, &[0x41; 40])));
     }
 
-    fn dns_query(&mut self, t: f64, client: Ipv4Addr, resolver: Ipv4Addr, name: &str, qtype: u16) {
+    fn dns_query(
+        &mut self,
+        t: f64,
+        client: Ipv4Addr,
+        resolver: Ipv4Addr,
+        name: &str,
+        qtype: u16,
+        answer: Option<Ipv4Addr>,
+    ) {
         let id = self.rng.next() as u16;
         let sp = self.rng.port();
+        self.dns_exchange(t, (client, sp), resolver, id, name, qtype, answer);
+    }
+
+    /// A query and its response, answering with `answer` if given (else no
+    /// records). Draws no random numbers.
+    #[allow(clippy::too_many_arguments)]
+    fn dns_exchange(
+        &mut self,
+        t: f64,
+        client: (Ipv4Addr, u16),
+        resolver: Ipv4Addr,
+        id: u16,
+        name: &str,
+        qtype: u16,
+        answer: Option<Ipv4Addr>,
+    ) {
         let q = dns::build_query(id, name, qtype);
-        self.frames.push((t, udp_frame(client, sp, resolver, 53, &q)));
-        let mut resp = q.clone();
-        resp[2] |= 0x80; // QR
-        self.frames.push((t + 0.004, udp_frame(resolver, 53, client, sp, &resp)));
+        self.frames.push((t, udp_frame(client.0, client.1, resolver, 53, &q)));
+        let addrs: Vec<IpAddr> = answer.into_iter().map(IpAddr::V4).collect();
+        let resp = dns::build_response(&q, None, &addrs, 300);
+        self.frames.push((t + 0.004, udp_frame(resolver, 53, client.0, client.1, &resp)));
     }
 }
 
@@ -261,8 +285,12 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
             for _ in 0..sessions {
                 let t = t0 + f64::from(minute) * 60.0 + g.rng.f64() * 58.0;
                 let name = *g.rng.pick(&BENIGN_NAMES);
-                g.dns_query(t, c, resolver, name, 1);
-                let dst = *g.rng.pick(&externals);
+                // Each name always resolves to the same address. The draw
+                // that used to pick one is kept so the rest of the capture
+                // does not shift.
+                let dst = externals[name.bytes().map(usize::from).sum::<usize>() % externals.len()];
+                g.dns_query(t, c, resolver, name, 1, Some(dst));
+                let _ = g.rng.pick(&externals);
                 let req_len = g.rng.range(200, 900) as usize;
                 let resp_len = g.rng.range(1_000, 12_000) as usize;
                 // A ClientHello naming the site (every other one padded past
@@ -295,10 +323,19 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
         // 1. Beaconing C2: every 60s ± 0.5s for the whole capture.
         scenarios.push(Scenario {
             name: "beacon",
-            description: "10.0.0.25 beacons to 185.220.101.45:443 every ~60s",
+            description: "10.0.0.25 beacons to 185.220.101.45:443 (telemetry.cdn-sync.example) every ~60s",
             start_minute: 0.5,
         });
         let c2 = Ipv4Addr::new(185, 220, 101, 45);
+        g.dns_exchange(
+            at(0.5) - 0.05,
+            (clients[5], 41_000),
+            resolver,
+            0xc2c2,
+            "telemetry.cdn-sync.example",
+            1,
+            Some(c2),
+        );
         let mut t = at(0.5);
         while t < at(minutes - 0.5) {
             let sp = g.rng.port();
@@ -371,7 +408,7 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
         for i in 0..120 {
             let label: String = (0..56).map(|_| B32[g.rng.range(0, 32) as usize] as char).collect();
             let name = format!("{label}.{i:x}.t.exfil-tunnel.net");
-            g.dns_query(at(26.0) + f64::from(i) * 0.4, clients[3], resolver, &name, 16);
+            g.dns_query(at(26.0) + f64::from(i) * 0.4, clients[3], resolver, &name, 16, None);
         }
 
         // 6. Reverse shell and crypto-miner traffic.

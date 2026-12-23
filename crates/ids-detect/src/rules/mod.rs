@@ -148,6 +148,10 @@ pub struct TlsMatchDef {
     /// Any offered ALPN value, e.g. `'^h2$'`.
     #[serde(default)]
     pub alpn: Option<String>,
+    /// Whether the ClientHello offers Encrypted Client Hello (see
+    /// `ClientHello::ech`: Chrome sends a decoy one on most connections).
+    #[serde(default)]
+    pub ech: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -258,6 +262,7 @@ struct TlsMatch {
     sni: Option<Regex>,
     ja4: Option<Regex>,
     alpn: Option<Regex>,
+    ech: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -428,6 +433,7 @@ fn compile_net(meta: RuleMeta, n: NetMatchDef, vars: &BTreeMap<String, String>) 
                 sni: t.sni.as_deref().map(|r| compile_regex(r, "tls.sni")).transpose()?,
                 ja4: t.ja4.as_deref().map(|r| compile_regex(r, "tls.ja4")).transpose()?,
                 alpn: t.alpn.as_deref().map(|r| compile_regex(r, "tls.alpn")).transpose()?,
+                ech: t.ech,
             })
         })
         .transpose()?;
@@ -579,6 +585,9 @@ impl NetRule {
             if t.alpn.as_ref().is_some_and(|r| !h.alpn.iter().any(|a| r.is_match(a))) {
                 return false;
             }
+            if t.ech.is_some_and(|e| e != h.ech) {
+                return false;
+            }
         }
         if !self.contents.is_empty() {
             if p.payload.is_empty() {
@@ -629,7 +638,7 @@ impl NetRule {
         if let Some(t) = p.tls() {
             a = a.detail(
                 "tls",
-                serde_json::json!({ "sni": t.sni, "ja4": t.ja4, "alpn": t.alpn, "version": t.version_name() }),
+                serde_json::json!({ "sni": t.sni, "ja4": t.ja4, "alpn": t.alpn, "version": t.version_name(), "ech": t.ech }),
             );
         }
         if !p.payload.is_empty() {
