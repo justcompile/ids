@@ -72,23 +72,23 @@ pub struct NetMatchDef {
     #[serde(default)]
     pub proto: Option<String>,
     #[serde(default)]
-    pub src_ip: Option<serde_yaml::Value>,
+    pub src_ip: Option<yaml_serde::Value>,
     #[serde(default)]
-    pub dst_ip: Option<serde_yaml::Value>,
+    pub dst_ip: Option<yaml_serde::Value>,
     #[serde(default)]
-    pub src_port: Option<serde_yaml::Value>,
+    pub src_port: Option<yaml_serde::Value>,
     #[serde(default)]
-    pub dst_port: Option<serde_yaml::Value>,
+    pub dst_port: Option<yaml_serde::Value>,
     /// Matches if either side's port matches.
     #[serde(default)]
-    pub port: Option<serde_yaml::Value>,
+    pub port: Option<yaml_serde::Value>,
     /// TCP flags: letters FSRPAUEC, `0` for none; suffix `+` = at least
     /// these, `*` = any of these; otherwise exact (ECE/CWR ignored unless listed).
     #[serde(default)]
     pub flags: Option<String>,
     /// Byte strings that must all appear in the payload. `|0d 0a|` = hex bytes.
     #[serde(default)]
-    pub content: Option<serde_yaml::Value>,
+    pub content: Option<yaml_serde::Value>,
     #[serde(default)]
     pub nocase: bool,
     /// Regex over the raw payload bytes.
@@ -111,7 +111,7 @@ pub struct NetMatchDef {
 pub struct HttpMatchDef {
     /// Method(s), case-insensitive exact match.
     #[serde(default)]
-    pub method: Option<serde_yaml::Value>,
+    pub method: Option<yaml_serde::Value>,
     /// Regexes over the respective fields.
     #[serde(default)]
     pub uri: Option<String>,
@@ -132,7 +132,7 @@ pub struct DnsMatchDef {
     pub query: Option<String>,
     /// Query type name(s) or number(s), e.g. TXT, ANY, AXFR.
     #[serde(default)]
-    pub qtype: Option<serde_yaml::Value>,
+    pub qtype: Option<yaml_serde::Value>,
 }
 
 /// Matches a TLS ClientHello. All fields are regexes.
@@ -167,8 +167,8 @@ pub struct HostMatchDef {
 }
 
 /// Flattens a YAML scalar / list (strings or integers) into strings.
-fn value_list(v: &serde_yaml::Value, what: &str) -> anyhow::Result<Vec<String>> {
-    use serde_yaml::Value;
+fn value_list(v: &yaml_serde::Value, what: &str) -> anyhow::Result<Vec<String>> {
+    use yaml_serde::Value;
     Ok(match v {
         Value::Null => vec![],
         Value::String(s) => vec![s.clone()],
@@ -324,13 +324,13 @@ impl RuleSet {
 
     /// Parses rules from YAML text. `origin` is used in error messages.
     pub fn add_yaml(&mut self, text: &str, origin: &str, vars: &BTreeMap<String, String>) -> anyhow::Result<()> {
-        let doc: serde_yaml::Value = serde_yaml::from_str(text).with_context(|| format!("{origin}: invalid YAML"))?;
+        let doc: yaml_serde::Value = yaml_serde::from_str(text).with_context(|| format!("{origin}: invalid YAML"))?;
         let items = match doc {
-            serde_yaml::Value::Null => return Ok(()),
-            serde_yaml::Value::Sequence(s) => s,
-            serde_yaml::Value::Mapping(mut m) => match m.remove("rules") {
-                Some(serde_yaml::Value::Sequence(s)) => s,
-                Some(serde_yaml::Value::Null) | None => return Ok(()),
+            yaml_serde::Value::Null => return Ok(()),
+            yaml_serde::Value::Sequence(s) => s,
+            yaml_serde::Value::Mapping(mut m) => match m.remove("rules") {
+                Some(yaml_serde::Value::Sequence(s)) => s,
+                Some(yaml_serde::Value::Null) | None => return Ok(()),
                 _ => bail!("{origin}: 'rules' must be a list"),
             },
             _ => bail!("{origin}: expected a list of rules"),
@@ -340,7 +340,7 @@ impl RuleSet {
         for (i, item) in items.into_iter().enumerate() {
             let hint =
                 item.get("id").and_then(|v| v.as_str()).map(str::to_string).unwrap_or_else(|| format!("#{}", i + 1));
-            let def: RuleDef = serde_yaml::from_value(item).with_context(|| format!("{origin}: rule {hint}"))?;
+            let def: RuleDef = yaml_serde::from_value(item).with_context(|| format!("{origin}: rule {hint}"))?;
             if !seen.insert(def.id.clone()) {
                 bail!("{origin}: duplicate rule id {}", def.id);
             }
@@ -381,13 +381,13 @@ fn compile_net(meta: RuleMeta, n: NetMatchDef, vars: &BTreeMap<String, String>) 
         Some("icmp") => Some(Transport::Icmp),
         Some(other) => bail!("unknown proto '{other}' (tcp, udp, icmp, ip)"),
     };
-    let ips = |v: &Option<serde_yaml::Value>, what: &str| -> anyhow::Result<IpList> {
+    let ips = |v: &Option<yaml_serde::Value>, what: &str| -> anyhow::Result<IpList> {
         match v {
             Some(v) => IpList::parse(&value_list(v, what)?, vars).with_context(|| what.to_string()),
             None => Ok(IpList::any()),
         }
     };
-    let ports = |v: &Option<serde_yaml::Value>, what: &str| -> anyhow::Result<PortList> {
+    let ports = |v: &Option<yaml_serde::Value>, what: &str| -> anyhow::Result<PortList> {
         match v {
             Some(v) => PortList::parse(&value_list(v, what)?).with_context(|| what.to_string()),
             None => Ok(PortList::default()),
