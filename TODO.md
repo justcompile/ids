@@ -12,6 +12,8 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [x] **Fuzz the parsers** (M). `cargo-fuzz` targets in `fuzz/` for the capture reader, decoder, DNS, HTTP, TLS, QUIC, the ClientHello buffer and the whole engine; `make fuzz`, and a CI job (1 minute per target on PRs, 10 weekly).
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
 - [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets, the DNS name cache).
+- [ ] **Replace `serde_yaml`** (S). It pulls in `unsafe-libyaml`, which is unmaintained (RUSTSEC-2024-0449). Only the rule loader in `ids-detect` uses it; every shipped rule must still load, and errors must still name the file and rule.
+- [ ] **Replace `chrono`** (M). Unmaintained (RUSTSEC-2026-0543); used in every crate and four fuzz targets. The timestamp format in alert JSON must not change, so existing alert logs still load and older sensors can still forward.
 
 ## 2. Detection coverage
 
