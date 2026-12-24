@@ -4,8 +4,8 @@
 //! telemetry (eBPF on Linux, EndpointSecurity on macOS) is the way to close
 //! that gap and is a natural extension point here.
 
-use chrono::Utc;
 use ids_core::HostEvent;
+use jiff::Timestamp;
 use std::collections::HashSet;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
 
@@ -38,7 +38,7 @@ impl ProcessMonitor {
         let mut current = HashSet::with_capacity(self.sys.processes().len());
         let mut events = Vec::new();
         let mut refreshed_users = false;
-        let ts = Utc::now();
+        let ts = Timestamp::now();
         for (pid, p) in self.sys.processes() {
             let key = (*pid, p.start_time());
             current.insert(key);

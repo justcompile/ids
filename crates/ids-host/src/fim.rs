@@ -6,9 +6,9 @@
 //! not defeated by `touch -r`). The first scan silently builds the baseline.
 
 use anyhow::Context;
-use chrono::Utc;
 use ids_core::config::{expand_home, FimConfig};
 use ids_core::{FileChangeKind, HostEvent};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -179,7 +179,7 @@ impl FimScanner {
     pub fn scan(&mut self) -> Vec<HostEvent> {
         let current = self.snapshot();
         let mut events = Vec::new();
-        let ts = Utc::now();
+        let ts = Timestamp::now();
         if self.initialized {
             for (path, now) in &current {
                 match self.baseline.get(path) {

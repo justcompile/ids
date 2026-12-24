@@ -53,11 +53,11 @@ impl HostDetector for FileIntegrityDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     fn ev(category: &str, change: FileChangeKind, details: Option<&str>) -> HostEvent {
         HostEvent::FileChange {
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             path: "/x".into(),
             change,
             category: category.into(),

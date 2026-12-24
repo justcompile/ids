@@ -36,11 +36,10 @@ pub trait HostDetector: Send {
 
 #[cfg(test)]
 pub(crate) mod testutil {
-    use chrono::{TimeZone, Utc};
     use ids_net::{AppLayer, FlowTable, FlowUpdate, Packet, TcpFlags, Transport};
 
-    pub fn at(secs: f64) -> chrono::DateTime<Utc> {
-        Utc.timestamp_opt(secs.floor() as i64, ((secs.fract()) * 1e9) as u32).unwrap()
+    pub fn at(secs: f64) -> jiff::Timestamp {
+        jiff::Timestamp::new(secs.floor() as i64, (secs.fract() * 1e9) as i32).unwrap()
     }
 
     pub fn tcp(src: &str, sp: u16, dst: &str, dp: u16, flags: u8, t: f64) -> Packet {

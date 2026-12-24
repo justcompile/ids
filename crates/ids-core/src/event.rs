@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::net::IpAddr;
@@ -55,7 +55,8 @@ impl AuthOutcome {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostEvent {
     ProcessStart {
-        ts: DateTime<Utc>,
+        #[serde(with = "crate::util::rfc3339")]
+        ts: Timestamp,
         pid: u32,
         ppid: Option<u32>,
         name: String,
@@ -64,7 +65,8 @@ pub enum HostEvent {
         user: Option<String>,
     },
     FileChange {
-        ts: DateTime<Utc>,
+        #[serde(with = "crate::util::rfc3339")]
+        ts: Timestamp,
         path: String,
         change: FileChangeKind,
         /// "integrity" for ordinary watched files, "persistence" for autostart locations.
@@ -75,7 +77,8 @@ pub enum HostEvent {
         details: Option<String>,
     },
     Auth {
-        ts: DateTime<Utc>,
+        #[serde(with = "crate::util::rfc3339")]
+        ts: Timestamp,
         service: String,
         outcome: AuthOutcome,
         user: Option<String>,
@@ -83,14 +86,15 @@ pub enum HostEvent {
         line: String,
     },
     LogLine {
-        ts: DateTime<Utc>,
+        #[serde(with = "crate::util::rfc3339")]
+        ts: Timestamp,
         source: String,
         line: String,
     },
 }
 
 impl HostEvent {
-    pub fn ts(&self) -> DateTime<Utc> {
+    pub fn ts(&self) -> Timestamp {
         match self {
             HostEvent::ProcessStart { ts, .. }
             | HostEvent::FileChange { ts, .. }
@@ -168,7 +172,7 @@ mod tests {
     #[test]
     fn fields_are_exposed() {
         let ev = HostEvent::Auth {
-            ts: Utc::now(),
+            ts: Timestamp::now(),
             service: "sshd".into(),
             outcome: AuthOutcome::Failure,
             user: Some("root".into()),
@@ -186,7 +190,7 @@ mod tests {
 
     #[test]
     fn serde_tagged() {
-        let ev = HostEvent::LogLine { ts: Utc::now(), source: "x".into(), line: "y".into() };
+        let ev = HostEvent::LogLine { ts: Timestamp::now(), source: "x".into(), line: "y".into() };
         let s = serde_json::to_string(&ev).unwrap();
         assert!(s.contains("\"type\":\"log_line\""));
     }

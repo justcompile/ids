@@ -289,7 +289,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Intel { cmd } => cmd_intel(&cfg, cmd),
         Cmd::Interfaces => cmd_interfaces(),
         Cmd::Synth { out, minutes, benign, seed } => {
-            let now = chrono::Utc::now().timestamp() as f64;
+            let now = jiff::Timestamp::now().as_second() as f64;
             let opts = ids_net::synth::SynthOptions {
                 seed,
                 // End the capture "now" so replayed alerts look current.

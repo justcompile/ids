@@ -2,8 +2,8 @@
 
 use crate::packet::{AppLayer, Packet, TcpFlags, Transport};
 use crate::{dns, http, tls};
-use chrono::{DateTime, Utc};
 use etherparse::{LaxNetSlice, LaxSlicedPacket, NetSlice, SlicedPacket, TransportSlice};
+use jiff::Timestamp;
 use std::net::IpAddr;
 
 /// Link-layer framing of captured data.
@@ -36,7 +36,7 @@ impl LinkType {
 
 /// Decodes one captured frame. Returns `None` for non-IP traffic (ARP, STP...)
 /// and for frames too damaged to parse.
-pub fn decode(link: LinkType, ts: DateTime<Utc>, data: &[u8], wire_len: usize) -> Option<Packet> {
+pub fn decode(link: LinkType, ts: Timestamp, data: &[u8], wire_len: usize) -> Option<Packet> {
     let (data_l3, is_eth) = match link {
         LinkType::Ethernet => (data, true),
         LinkType::RawIp => (data, false),
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn decodes_tcp_http() {
         let frame = eth_tcp(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n", false);
-        let p = decode(LinkType::Ethernet, Utc::now(), &frame, frame.len()).unwrap();
+        let p = decode(LinkType::Ethernet, Timestamp::now(), &frame, frame.len()).unwrap();
         assert_eq!(p.transport, Transport::Tcp);
         assert_eq!(p.dst_port, 80);
         assert_eq!(p.src_ip.to_string(), "10.0.0.1");
@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn decodes_syn() {
         let frame = eth_tcp(b"", true);
-        let p = decode(LinkType::Ethernet, Utc::now(), &frame, frame.len()).unwrap();
+        let p = decode(LinkType::Ethernet, Timestamp::now(), &frame, frame.len()).unwrap();
         assert!(p.tcp_flags.is_syn());
         assert_eq!(p.app, AppLayer::None);
     }
@@ -237,7 +237,7 @@ mod tests {
             .udp(5555, 53)
             .write(&mut frame, &q)
             .unwrap();
-        let p = decode(LinkType::Ethernet, Utc::now(), &frame, frame.len()).unwrap();
+        let p = decode(LinkType::Ethernet, Timestamp::now(), &frame, frame.len()).unwrap();
         assert!(p.src_ip.is_ipv6());
         assert_eq!(p.ttl, 32);
         assert_eq!(p.dns().unwrap().questions[0].name, "example.org");
@@ -247,11 +247,11 @@ mod tests {
     fn decodes_null_and_raw() {
         let mut ip = Vec::new();
         PacketBuilder::ipv4([127, 0, 0, 1], [127, 0, 0, 1], 64).udp(1, 2).write(&mut ip, b"hi").unwrap();
-        let p = decode(LinkType::RawIp, Utc::now(), &ip, ip.len()).unwrap();
+        let p = decode(LinkType::RawIp, Timestamp::now(), &ip, ip.len()).unwrap();
         assert_eq!(p.payload, b"hi");
         let mut null = vec![2, 0, 0, 0];
         null.extend_from_slice(&ip);
-        assert!(decode(LinkType::Null, Utc::now(), &null, null.len()).is_some());
+        assert!(decode(LinkType::Null, Timestamp::now(), &null, null.len()).is_some());
     }
 
     #[test]
@@ -259,7 +259,7 @@ mod tests {
         let body = [&b"GET /a HTTP/1.1\r\nHost: x\r\n"[..], &[b'A'; 900]].concat();
         let frame = eth_tcp(&body, false);
         // 54 bytes of Ethernet, IPv4 and TCP headers, then the request line.
-        let p = decode(LinkType::Ethernet, Utc::now(), &frame[..96], frame.len()).unwrap();
+        let p = decode(LinkType::Ethernet, Timestamp::now(), &frame[..96], frame.len()).unwrap();
         assert_eq!((p.transport, p.dst_port), (Transport::Tcp, 80));
         assert_eq!(p.payload, &body[..42]);
         assert_eq!(p.payload_len(), body.len());
@@ -272,7 +272,7 @@ mod tests {
             .udp(5555, 53)
             .write(&mut udp, &[&q[..], &[0; 300]].concat())
             .unwrap();
-        let p = decode(LinkType::RawIp, Utc::now(), &udp[..96], udp.len()).unwrap();
+        let p = decode(LinkType::RawIp, Timestamp::now(), &udp[..96], udp.len()).unwrap();
         assert_eq!(p.dns().unwrap().questions[0].name, "example.org");
         assert_eq!(p.payload_len(), q.len() + 300);
     }
@@ -281,9 +281,9 @@ mod tests {
     fn skips_frames_cut_inside_headers() {
         let frame = eth_tcp(b"payload", false);
         for keep in [10, 20, 40, 53] {
-            assert!(decode(LinkType::Ethernet, Utc::now(), &frame[..keep], frame.len()).is_none(), "kept {keep}");
+            assert!(decode(LinkType::Ethernet, Timestamp::now(), &frame[..keep], frame.len()).is_none(), "kept {keep}");
         }
-        assert!(decode(LinkType::Ethernet, Utc::now(), &frame[..54], frame.len()).is_some());
+        assert!(decode(LinkType::Ethernet, Timestamp::now(), &frame[..54], frame.len()).is_some());
     }
 
     #[test]
@@ -291,7 +291,7 @@ mod tests {
         // The same bytes as a cut frame, but nothing was cut: a malformed
         // packet that no host would accept.
         let frame = eth_tcp(&[b'A'; 900], false);
-        assert!(decode(LinkType::Ethernet, Utc::now(), &frame[..96], 96).is_none());
+        assert!(decode(LinkType::Ethernet, Timestamp::now(), &frame[..96], 96).is_none());
     }
 
     #[test]
@@ -300,7 +300,7 @@ mod tests {
         let mut frame = arp.to_vec();
         frame[12] = 0x08;
         frame[13] = 0x06;
-        assert!(decode(LinkType::Ethernet, Utc::now(), &frame, frame.len()).is_none());
-        assert!(decode(LinkType::Ethernet, Utc::now(), &[0u8; 3], 3).is_none());
+        assert!(decode(LinkType::Ethernet, Timestamp::now(), &frame, frame.len()).is_none());
+        assert!(decode(LinkType::Ethernet, Timestamp::now(), &[0u8; 3], 3).is_none());
     }
 }

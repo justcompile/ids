@@ -182,11 +182,11 @@ impl FlowTable {
 mod tests {
     use super::*;
     use crate::packet::AppLayer;
-    use chrono::{TimeZone, Utc};
+    use jiff::Timestamp;
 
     fn pkt(src: &str, sp: u16, dst: &str, dp: u16, flags: u8, t: i64) -> Packet {
         Packet {
-            ts: Utc.timestamp_opt(t, 0).unwrap(),
+            ts: Timestamp::from_second(t).unwrap(),
             src_ip: src.parse().unwrap(),
             dst_ip: dst.parse().unwrap(),
             transport: Transport::Tcp,

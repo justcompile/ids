@@ -84,7 +84,7 @@ impl Default for ConsoleSink {
 
 impl AlertSink for ConsoleSink {
     fn emit(&self, alert: &Alert) -> anyhow::Result<()> {
-        let ts = alert.timestamp.format("%Y-%m-%d %H:%M:%S%.3f");
+        let ts = alert.timestamp.strftime("%Y-%m-%d %H:%M:%S%.3f");
         let line = alert.summary();
         let mut out = std::io::stdout().lock();
         if self.color {

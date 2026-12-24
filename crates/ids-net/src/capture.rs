@@ -3,7 +3,7 @@
 use crate::decode::{decode, LinkType};
 use crate::packet::Packet;
 use anyhow::{bail, Context};
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use pcap_file::pcap::PcapReader;
 use pcap_file::pcapng::{Block, PcapNgReader};
 use std::fs::File;
@@ -23,8 +23,8 @@ pub struct CaptureStats {
     pub dropped: u64,
 }
 
-fn dur_to_ts(d: Duration) -> DateTime<Utc> {
-    Utc.timestamp_opt(d.as_secs() as i64, d.subsec_nanos()).single().unwrap_or_else(Utc::now)
+fn dur_to_ts(d: Duration) -> Timestamp {
+    Timestamp::new(d.as_secs() as i64, d.subsec_nanos() as i32).unwrap_or_else(|_| Timestamp::now())
 }
 
 /// Reads every packet of a pcap or pcapng file, calling `f` for each decoded
@@ -186,10 +186,8 @@ pub mod live {
                         stats.frames += 1;
                         let tv = p.header.ts;
                         #[allow(clippy::unnecessary_cast)] // time_t is i32 on some targets
-                        let ts = Utc
-                            .timestamp_opt(tv.tv_sec as i64, (tv.tv_usec as u32).min(999_999) * 1000)
-                            .single()
-                            .unwrap_or_else(Utc::now);
+                        let ts = Timestamp::new(tv.tv_sec as i64, (tv.tv_usec as i32).clamp(0, 999_999) * 1000)
+                            .unwrap_or_else(|_| Timestamp::now());
                         match decode(self.link, ts, p.data, p.header.len as usize) {
                             Some(pkt) => {
                                 stats.decoded += 1;
@@ -284,7 +282,7 @@ mod tests {
     fn read_bytes(bytes: &[u8]) -> (CaptureStats, Vec<i64>) {
         let mut ts = Vec::new();
         let stats = read_capture(BufReader::new(bytes), |p| {
-            ts.push(p.ts.timestamp_micros());
+            ts.push(p.ts.as_microsecond());
             true
         })
         .unwrap();
