@@ -44,7 +44,7 @@ impl ThresholdDef {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Threshold {
     pub count: u32,
     pub seconds: f64,
@@ -95,6 +95,11 @@ impl ThresholdTracker {
             Mode::Limit => st.count <= t.count,
         };
         fire.then_some(st.count)
+    }
+
+    /// Forgets the windows of rules for which `keep` is false.
+    pub fn retain_rules(&mut self, keep: impl Fn(&str) -> bool) {
+        self.state.retain(|(rule, _), _| keep(rule));
     }
 
     pub fn gc(&mut self, now: f64) {

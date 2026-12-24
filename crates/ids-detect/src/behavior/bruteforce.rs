@@ -78,7 +78,7 @@ impl NetDetector for BruteForceDetector {
                 .src(pkt.src_ip, None)
                 .dst(pkt.dst_ip, Some(pkt.dst_port))
                 .proto("tcp")
-                .tags(["credential-access", "bruteforce"])
+                .tags(["credential-access", "bruteforce", "T1110"])
                 .description(format!(
                     "{} opened {n} {svc} connections to {} within {}s",
                     pkt.src_ip, pkt.dst_ip, self.cfg.window_secs

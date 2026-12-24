@@ -114,6 +114,9 @@ pub struct DetectConfig {
     pub file_integrity: FileIntegrityDetectConfig,
     pub anomaly: AnomalyConfig,
     pub intel: IntelConfig,
+    /// Alerts not to raise, by rule and address.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suppress: Vec<SuppressConfig>,
     /// Seconds of inactivity after which a flow is expired.
     pub flow_timeout_secs: u64,
     /// Upper bound on tracked flows (oldest are evicted beyond this).
@@ -136,6 +139,7 @@ impl Default for DetectConfig {
             file_integrity: Default::default(),
             anomaly: Default::default(),
             intel: Default::default(),
+            suppress: Vec::new(),
             flow_timeout_secs: 120,
             max_flows: 200_000,
         }
@@ -233,6 +237,24 @@ impl Default for DnsTunnelConfig {
             ignore_suffixes: vec!["in-addr.arpa".into(), "ip6.arpa".into(), "local".into(), "invalid".into()],
         }
     }
+}
+
+/// Silences alerts that match every condition given. An empty condition
+/// matches anything, but an entry needs at least one.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SuppressConfig {
+    /// Rule ids, or prefixes ending in `*` (`NET-107*`).
+    pub rules: Vec<String>,
+    /// Source addresses, in rule syntax (`10.0.0.5`, `!10.0.0.0/8`, `$HOME_NET`).
+    pub src: Vec<String>,
+    /// Destination addresses.
+    pub dst: Vec<String>,
+    /// Addresses on either side.
+    pub ip: Vec<String>,
+    /// Why; for whoever reads the config next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Threat-intelligence lists: known-bad addresses, networks, domains and

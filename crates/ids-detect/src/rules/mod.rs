@@ -8,7 +8,7 @@
 //! - id: NET-1010
 //!   title: SQL injection attempt in HTTP request
 //!   severity: high
-//!   tags: [web, sqli]
+//!   tags: [web, sqli, T1190]
 //!   network:
 //!     proto: tcp
 //!     dst_ip: $HOME_NET
@@ -35,7 +35,7 @@ use ids_core::{Alert, AlertSource, DetectionKind, HostEvent, HostEventKind, Seve
 use ids_net::{Packet, TcpFlags, Transport};
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // --------------------------------------------------------------- definitions
@@ -308,6 +308,12 @@ fn compile_regex(pattern: &str, what: &str) -> anyhow::Result<Regex> {
 }
 
 impl RuleSet {
+    /// The threshold of every loaded rule that has one, by rule id.
+    pub(crate) fn thresholds(&self) -> HashMap<&str, &threshold::Threshold> {
+        let metas = self.net.iter().map(|r| &r.meta).chain(self.host.iter().map(|r| &r.meta));
+        metas.filter_map(|m| Some((m.id.as_str(), m.threshold.as_ref()?))).collect()
+    }
+
     pub fn len(&self) -> usize {
         self.net.len() + self.host.len()
     }

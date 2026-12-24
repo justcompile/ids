@@ -133,6 +133,8 @@ table.alerts td.num, .mono { font-variant-numeric: tabular-nums; }
 .sev { display: inline-flex; align-items: center; gap: 6px; }
 @keyframes flash { from { background: var(--wash); } to { background: transparent; } }
 tr.new { animation: flash 2.5s ease-out; }
+a.pill { text-decoration: none; }
+a.pill:hover, a.pill:focus-visible { text-decoration: underline; }
 .pill { display: inline-block; font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--ring); color: var(--text-2); }
 
 #tip { position: fixed; pointer-events: none; z-index: 50; background: var(--surface); border: 1px solid var(--ring); border-radius: 8px;
@@ -624,6 +626,16 @@ function onAlert(a) {
 }
 
 // ------------------------------------------------------------------ drawer
+// MITRE ATT&CK technique ids link to the technique. The strict pattern matters:
+// tags of forwarded alerts come from other machines.
+function tagPill(t) {
+  const m = /^(T\d{4})(?:\.(\d{3}))?$/.exec(t);
+  const style = "margin-right:4px";
+  if (!m) return el("span", { class: "pill", style, text: t });
+  const href = `https://attack.mitre.org/techniques/${m[1]}/${m[2] ? m[2] + "/" : ""}`;
+  return el("a", { class: "pill", style, href, target: "_blank", rel: "noopener noreferrer", title: "MITRE ATT&CK technique", text: `${t} ↗` });
+}
+
 function openDrawer(a) {
   state.open = a;
   $("#d-title").textContent = a.title;
@@ -638,7 +650,7 @@ function openDrawer(a) {
   add("Destination", a.dst_ip ? el("span", { class: "mono", text: endpoint(a.dst_ip, a.dst_port) }) : null);
   add("Destination name", a.dst_name ? el("span", { class: "mono", text: a.dst_name, title: "Looked up in DNS by the source" }) : null);
   add("Protocol", a.proto);
-  add("Tags", (a.tags || []).length ? el("span", {}, ...a.tags.map((t) => el("span", { class: "pill", style: "margin-right:4px", text: t }))) : null);
+  add("Tags", (a.tags || []).length ? el("span", {}, ...a.tags.map(tagPill)) : null);
   add("Description", a.description);
   const actions = el("div", { class: "actions" },
     el("button", { class: "btn", text: "Copy JSON", onclick: (e) => { navigator.clipboard?.writeText(JSON.stringify(a, null, 2)); e.target.textContent = "Copied"; } }),

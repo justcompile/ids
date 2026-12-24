@@ -12,6 +12,8 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [x] **Fuzz the parsers** (M). `cargo-fuzz` targets in `fuzz/` for the capture reader, decoder, DNS, HTTP, TLS, QUIC, the ClientHello buffer and the whole engine; `make fuzz`, and a CI job (1 minute per target on PRs, 10 weekly).
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
 - [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets, the DNS name cache).
+- [ ] **Replace `serde_yaml`** (S). It pulls in `unsafe-libyaml`, which is unmaintained (RUSTSEC-2024-0449). Only the rule loader in `ids-detect` uses it; every shipped rule must still load, and errors must still name the file and rule.
+- [ ] **Replace `chrono`** (M). Unmaintained (RUSTSEC-2026-0543); used in every crate and four fuzz targets. The timestamp format in alert JSON must not change, so existing alert logs still load and older sensors can still forward.
 
 ## 2. Detection coverage
 
@@ -25,15 +27,15 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [ ] **Kernel-level host telemetry** (L). eBPF (`aya`) on Linux and EndpointSecurity on macOS for process exec, network connect and file events — removes the 2 s polling gap and attributes connections to processes.
 - [ ] **Real-time FIM** (M). inotify / FSEvents instead of periodic scans, keeping the scan as a periodic reconciliation.
 - [ ] **journald reader** (S). Read the systemd journal directly instead of relying on `auth.log`.
-- [ ] **MITRE ATT&CK mapping** (S). Add technique IDs (`T1046`, `T1110`, ...) to rule tags and show them in the dashboard.
+- [x] **MITRE ATT&CK mapping** (S). Technique IDs (`T1046`, `T1110`, ...) in the tags of rules and behaviour detectors, linked from the dashboard.
 
 ## 3. Operations
 
-- [ ] **Rule hot reload** (S). `Engine::replace_rules` already exists; wire it to SIGHUP and a `POST /api/rules/reload` endpoint.
+- [x] **Rule hot reload** (S). SIGHUP or `POST /api/rules/reload` (token required) reloads rules and suppressions, all or nothing.
 - [ ] **Persistent alert storage** (M). SQLite (or DuckDB) behind the server so history survives restarts beyond the JSON-lines tail and can be queried over longer ranges.
 - [ ] **More outputs** (S each). Syslog (RFC 5424), webhooks (Slack/Teams/PagerDuty) with severity routing, and a Prometheus `/metrics` endpoint (packets, drops, alerts by rule).
 - [ ] **Alert correlation** (M). Group related alerts into incidents — e.g. scan → brute force → successful login → new persistence from the same source — with a combined severity.
-- [ ] **Suppression list** (S). Config-driven suppressions by rule + IP/CIDR, so known-noisy sources can be silenced without disabling rules.
+- [x] **Suppression list** (S). `[[detect.suppress]]`: by rule ID or prefix and source, destination or either address.
 - [ ] **Packaging** (M). systemd unit and launchd plist, a Dockerfile (sensor with `--net=host`), Homebrew formula, release binaries for macOS/Linux.
 - [ ] **Higher-throughput capture** (L). Shard the engine by flow hash across threads; AF_PACKET / AF_XDP on Linux for multi-gigabit links.
 

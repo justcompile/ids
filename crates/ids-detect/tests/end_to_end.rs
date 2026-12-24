@@ -306,3 +306,108 @@ fn a_missing_local_intel_list_is_an_error() {
     let err = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).err().unwrap();
     assert!(err.to_string().contains("intel list gone"), "{err}");
 }
+
+/// Runs the default synthetic attacks with `toml` as the configuration.
+fn run_with(toml: &str) -> (Vec<Alert>, ids_detect::EngineSnapshot) {
+    let cfg = toml::from_str::<ids_core::Config>(toml).unwrap().detect;
+    let mut engine = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).unwrap();
+    let mut out = Vec::new();
+    for (t, data) in generate(&SynthOptions::default()).0 {
+        let pkt = decode(LinkType::Ethernet, ids_core::util::secs_to_ts(t), &data, data.len()).unwrap();
+        engine.process_packet(&pkt, &mut out);
+    }
+    engine.flush(&mut out);
+    (out, engine.snapshot())
+}
+
+#[test]
+fn suppressions_silence_only_what_they_name() {
+    let key = |a: &Alert| (a.rule_id.clone(), a.src_ip, a.dst_ip);
+    let (all, snap) = run_with("");
+    assert_eq!(snap.suppressed, 0);
+    let (got, snap) = run_with(
+        r#"
+        [[detect.suppress]]
+        rules = ["BHV-BEACON", "ANOM-*"]
+        [[detect.suppress]]
+        rules = ["NET-1001"]
+        src = ["192.0.2.255"]
+        "#,
+    );
+    let gone = |id: &str| id == "BHV-BEACON" || id.starts_with("ANOM-");
+    let want: Vec<_> = all.iter().filter(|a| !gone(&a.rule_id)).map(key).collect();
+    assert_eq!(got.iter().map(key).collect::<Vec<_>>(), want);
+    assert_eq!(snap.suppressed as usize, all.len() - got.len());
+    // The statistics agree with what came out.
+    assert_eq!(snap.alerts as usize, got.len());
+    assert_eq!(snap.alerts_by_detector.values().sum::<u64>() as usize, got.len());
+}
+
+fn failed_login(src: &str, t: f64) -> ids_core::HostEvent {
+    ids_core::HostEvent::Auth {
+        ts: ids_core::util::secs_to_ts(t),
+        service: "sshd".into(),
+        outcome: ids_core::AuthOutcome::Failure,
+        user: Some("root".into()),
+        src_ip: Some(src.parse().unwrap()),
+        line: String::new(),
+    }
+}
+
+/// An engine whose only rule alerts once an hour, across all sources.
+fn hourly_rule(suppress: &str) -> (Engine, impl Fn(u32) -> ids_detect::RuleSet) {
+    let cfg = toml::from_str::<ids_core::Config>(suppress).unwrap().detect;
+    let rules = |seconds: u32| {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = format!(
+            "- {{ id: T-1, title: t, host: {{ event: auth, match: {{ outcome: failure }} }}, \
+             threshold: {{ count: 1, seconds: {seconds}, track: by_rule, type: limit }} }}"
+        );
+        std::fs::write(dir.path().join("r.yaml"), yaml).unwrap();
+        load_rules(&[dir.path().to_path_buf()], &Default::default()).unwrap()
+    };
+    (Engine::new(&cfg, rules(3600)).unwrap(), rules)
+}
+
+#[test]
+fn a_suppressed_source_does_not_use_up_a_shared_limit() {
+    let (mut engine, _) = hourly_rule("[[detect.suppress]]\nrules = [\"T-1\"]\nsrc = [\"10.0.0.1\"]");
+    let mut out = Vec::new();
+    engine.process_host_event(&failed_login("10.0.0.1", 1000.0), &mut out);
+    assert!(out.is_empty());
+    engine.process_host_event(&failed_login("10.0.0.2", 1001.0), &mut out);
+    assert_eq!(out.len(), 1, "the other source still alerts");
+}
+
+#[test]
+fn reloading_keeps_the_limits_of_unchanged_rules() {
+    let (mut engine, rules) = hourly_rule("");
+    let fires = |engine: &mut Engine, t| {
+        let mut out = Vec::new();
+        engine.process_host_event(&failed_login("10.0.0.1", t), &mut out);
+        out.len()
+    };
+    assert_eq!(fires(&mut engine, 1000.0), 1);
+    engine.replace_rules(rules(3600));
+    assert_eq!(fires(&mut engine, 1001.0), 0, "same threshold: still limited");
+    engine.replace_rules(rules(1800));
+    assert_eq!(fires(&mut engine, 1002.0), 1, "new threshold: starts afresh");
+}
+
+#[test]
+fn technique_tags_are_well_formed() {
+    let cfg = DetectConfig::default();
+    let rules = load_rules(&[shipped_rules()], &cfg.vars).unwrap();
+    let from_rules = rules.net.iter().map(|r| &r.meta).chain(rules.host.iter().map(|r| &r.meta));
+    let tags: Vec<String> = from_rules
+        .flat_map(|m| m.tags.clone())
+        .chain(run(&SynthOptions::default()).into_iter().flat_map(|a| a.tags))
+        .filter(|t| t.starts_with('T'))
+        .collect();
+    assert!(tags.iter().any(|t| t == "T1046"));
+    let digits = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    for t in &tags {
+        let (id, sub) = t[1..].split_once('.').map_or((&t[1..], None), |(a, b)| (a, Some(b)));
+        assert!(digits(id, 4) && sub.is_none_or(|s| digits(s, 3)), "malformed technique id {t}");
+    }
+}

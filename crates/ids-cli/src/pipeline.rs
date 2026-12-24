@@ -1,5 +1,6 @@
 //! Glue between event sources, the engine and alert sinks.
 
+use crate::reload::Update;
 use crossbeam_channel::{never, select, Receiver};
 use ids_core::config::Config;
 use ids_core::sink::{AlertSink, ConsoleSink, Dispatcher, ForwardSink, JsonLinesSink};
@@ -74,12 +75,14 @@ pub fn sinks(cfg: &Config, opts: SinkOptions) -> anyhow::Result<Sinks> {
 pub type StatsFn = Box<dyn Fn(&EngineSnapshot) + Send>;
 
 /// Runs the engine on its own thread, fed by packet and host-event channels.
+/// `updates` delivers reloaded rules, applied between two events.
 /// Returns the engine when both channels are closed.
 pub fn spawn_engine(
     mut engine: Engine,
     dispatcher: Arc<Dispatcher>,
     packets: Option<Receiver<Packet>>,
     host: Option<Receiver<HostEvent>>,
+    mut updates: Receiver<Update>,
     on_stats: StatsFn,
 ) -> JoinHandle<Engine> {
     std::thread::Builder::new()
@@ -106,6 +109,13 @@ pub fn spawn_engine(
                             host_open = false;
                             host_rx = never();
                         }
+                    },
+                    recv(updates) -> m => match m {
+                        Ok(u) => {
+                            engine.replace_rules(u.rules);
+                            engine.replace_suppressions(u.suppress);
+                        }
+                        Err(_) => updates = never(),
                     },
                     default(Duration::from_millis(500)) => {}
                 }

@@ -142,6 +142,20 @@ alert_every_secs = 3600       # one alert per host and indicator per hour
 # path = "intel/local.txt"
 # severity = "high"
 
+# Suppressions: known-noisy sources to silence without disabling the rule for
+# everyone. All conditions of an entry must hold: `rules` (ids, or prefixes
+# ending in *), `src`, `dst`, or `ip` for either side. Applied by the process
+# that raises the alert, and reloaded together with the rules (SIGHUP).
+# [[detect.suppress]]
+# rules = ["BHV-BEACON"]
+# src = ["192.168.1.20"]
+# reason = "NAS checks for updates every 5 minutes"
+#
+# [[detect.suppress]]
+# rules = ["BHV-*", "NET-100*"]
+# ip = ["192.168.1.50"]
+# reason = "vulnerability scanner"
+
 # ---------------------------------------------------------------------- agent
 # Path defaults depend on the OS (macOS vs Linux); these are the Linux ones.
 

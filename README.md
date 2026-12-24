@@ -108,7 +108,7 @@ Rules are YAML files with one rule per list item. A rule has either a `network:`
 - id: NET-1010
   title: SQL injection attempt
   severity: high                 # info | low | medium | high | critical
-  tags: [web, sqli]
+  tags: [web, sqli, T1190]       # T… = MITRE ATT&CK technique
   network:
     proto: tcp
     dst_ip: $HOME_NET            # any | CIDR | !CIDR | $VAR | lists
@@ -149,6 +149,32 @@ ids --rules my-rules/ pcap x.pcap
 ```
 
 Errors name the file, the rule and the problem. For example: `rules/x.yaml: rule NET-9: 'flags' requires proto: tcp`.
+
+Tags that are [MITRE ATT&CK](https://attack.mitre.org/) technique IDs, such as `T1046` or `T1059.004`, link to the technique in the dashboard, and searching for one there finds its alerts. The shipped rules and the behaviour detectors carry them wherever a technique fits.
+
+### Suppressing known noise
+
+To silence a source you know about without disabling the rule for everyone, add a suppression to the config:
+
+```toml
+[[detect.suppress]]
+rules = ["BHV-BEACON", "NET-107*"]   # rule ids, or prefixes ending in *
+src = ["192.168.1.20"]               # also: dst, or ip for either side
+reason = "NAS checks for updates every 5 minutes"
+```
+
+All conditions of an entry must hold, and one that would silence everything is an error. Addresses use the rule syntax (CIDR, `!`, `$HOME_NET`). Suppressed alerts are dropped before the log, the console and forwarding; the engine statistics count them as `suppressed`. A suppression applies in the process that raises the alert, so put it in the sensor's config, not the collector's.
+
+### Reloading
+
+A running `sensor`, `agent` or `serve` picks up edited rules and suppressions without losing its flows, baselines or rate limits:
+
+```sh
+sudo pkill -HUP -x ids                       # any mode
+curl -X POST -H "Authorization: Bearer $IDS_TOKEN" http://127.0.0.1:8080/api/rules/reload   # serve
+```
+
+If anything fails to load, the error is reported and the current rules stay in place. Other settings, including `[detect.vars]`, need a restart. The endpoint reloads the engine inside `serve`, not remote sensors, and only works when a token is configured.
 
 ## Anomaly baselines
 
@@ -209,7 +235,7 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
   "src_ip": "203.0.113.77", "src_port": 37069,
   "dst_ip": "10.0.0.10", "dst_port": 80,
   "proto": "tcp",
-  "tags": ["web", "sqli", "initial-access"],
+  "tags": ["web", "sqli", "initial-access", "T1190"],
   "details": {
     "http": { "method": "GET", "uri": "/products.php?id=1%20UNION%20SELECT%20username,password%20FROM%20users--",
               "host": "10.0.0.10", "user_agent": "sqlmap/1.7.2#stable (https://sqlmap.org)" },
@@ -229,6 +255,7 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 | `GET /api/stats?…same filters…` | Counts, 60-minute timeline, top rules and sources, sensors |
 | `GET /api/stream` | Server-Sent Events: `alert` events, plus `lagged` if the client fell behind |
 | `POST /api/ingest` | Body `{sensor, role, alerts: [...], stats}`; `Authorization: Bearer <token>` when a token is configured |
+| `POST /api/rules/reload` | Reload rules and suppressions; needs a configured token. `422` with the reason if they don't load, `409` if this process only collects |
 | `GET /healthz` | Liveness check |
 
 ## Architecture

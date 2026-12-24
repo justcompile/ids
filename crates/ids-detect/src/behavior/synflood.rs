@@ -87,7 +87,7 @@ impl NetDetector for SynFloodDetector {
                     .at(pkt.ts)
                     .dst(pkt.dst_ip, Some(pkt.dst_port))
                     .proto("tcp")
-                    .tags(["dos", "synflood"])
+                    .tags(["dos", "synflood", "T1499.001"])
                     .description(format!(
                         "{:.0} SYN/s to {}:{} from {}{} sources",
                         rate,

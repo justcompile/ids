@@ -4,6 +4,9 @@
 # optional `description`/`tags`/`enabled`, a `network:` match section and an
 # optional `threshold:`. All conditions in the match section must hold.
 #
+# Tags that are MITRE ATT&CK technique ids (T1046, T1059.004) link to the
+# technique in the dashboard. Leave them out where no technique really fits.
+#
 # network:
 #   proto:     tcp | udp | icmp | ip            (default: any)
 #   src_ip / dst_ip:   any | 10.0.0.0/8 | !1.2.3.4 | $HOME_NET | [list]
@@ -31,7 +34,7 @@ rules:
   - id: NET-1001
     title: TCP NULL scan
     severity: medium
-    tags: [recon, scan]
+    tags: [recon, scan, T1046]
     description: TCP segment with no flags set; legitimate stacks never send these.
     network: { proto: tcp, flags: "0" }
     threshold: { count: 1, seconds: 60, track: by_src, type: limit }
@@ -39,21 +42,21 @@ rules:
   - id: NET-1002
     title: TCP FIN scan
     severity: medium
-    tags: [recon, scan]
+    tags: [recon, scan, T1046]
     network: { proto: tcp, flags: "F" }
     threshold: { count: 1, seconds: 60, track: by_src, type: limit }
 
   - id: NET-1003
     title: TCP XMAS scan
     severity: medium
-    tags: [recon, scan]
+    tags: [recon, scan, T1046]
     network: { proto: tcp, flags: "FPU" }
     threshold: { count: 1, seconds: 60, track: by_src, type: limit }
 
   - id: NET-1004
     title: Scanner or attack tool user agent
     severity: medium
-    tags: [recon, web]
+    tags: [recon, web, T1595.002]
     network:
       proto: tcp
       http: { user_agent: '(?i)(sqlmap|nikto|nmap|masscan|zgrab|gobuster|dirbuster|wpscan|nuclei|hydra|acunetix|netsparker|w3af|feroxbuster|ffuf)' }
@@ -63,7 +66,7 @@ rules:
   - id: NET-1010
     title: SQL injection attempt
     severity: high
-    tags: [web, sqli, initial-access]
+    tags: [web, sqli, initial-access, T1190]
     network:
       proto: tcp
       http:
@@ -72,7 +75,7 @@ rules:
   - id: NET-1011
     title: Path traversal attempt
     severity: high
-    tags: [web, traversal]
+    tags: [web, traversal, T1190]
     network:
       proto: tcp
       http: { uri: '(?i)(\.\./|\.\.%2f|%2e%2e(/|%2f)|%252e%252e|\.\.\\|%c0%ae%c0%ae)' }
@@ -80,7 +83,7 @@ rules:
   - id: NET-1012
     title: Command injection attempt
     severity: high
-    tags: [web, rce]
+    tags: [web, rce, T1190, T1059]
     # Short tokens like "|id " turn up by chance in encrypted or compressed
     # data (about once per 16 MB), so only look inside HTTP requests.
     network:
@@ -94,7 +97,7 @@ rules:
   - id: NET-1013
     title: Cross-site scripting attempt
     severity: medium
-    tags: [web, xss]
+    tags: [web, xss, T1189]
     network:
       proto: tcp
       http: { uri: '(?i)(<|%3c)(\s|%20)*(script|img|svg|iframe)[^>]*?(>|%3e|on\w+(=|%3d))|javascript(:|%3a)' }
@@ -102,7 +105,7 @@ rules:
   - id: NET-1014
     title: Log4Shell JNDI lookup (CVE-2021-44228)
     severity: critical
-    tags: [web, rce, cve-2021-44228]
+    tags: [web, rce, cve-2021-44228, T1190]
     description: A ${jndi:...} lookup string, including common obfuscations, in any TCP payload.
     network:
       proto: tcp
@@ -111,7 +114,7 @@ rules:
   - id: NET-1015
     title: Shellshock attempt (CVE-2014-6271)
     severity: high
-    tags: [web, rce, cve-2014-6271]
+    tags: [web, rce, cve-2014-6271, T1190, T1059.004]
     network:
       proto: tcp
       http: { header: '\(\)\s*\{\s*[^}]*;\s*\}\s*;' }
@@ -119,7 +122,7 @@ rules:
   - id: NET-1016
     title: Access to sensitive file
     severity: medium
-    tags: [web, discovery]
+    tags: [web, discovery, T1190, T1552.001]
     network:
       proto: tcp
       http: { uri: '(?i)(/etc/(passwd|shadow)|/\.env(\b|$)|/\.git/(config|HEAD)|wp-config\.php|/\.aws/credentials|/\.ssh/id_|/server-status|/phpinfo\.php|/actuator/(env|heapdump))' }
@@ -127,7 +130,7 @@ rules:
   - id: NET-1017
     title: Web shell command parameter
     severity: high
-    tags: [web, webshell, persistence]
+    tags: [web, webshell, persistence, T1505.003]
     network:
       proto: tcp
       http: { uri: '(?i)\.(php|jsp|aspx?)\?(cmd|exec|command|shell)=' }
@@ -153,7 +156,7 @@ rules:
   - id: NET-1022
     title: Inbound Telnet connection
     severity: medium
-    tags: [cleartext, lateral-movement]
+    tags: [cleartext, lateral-movement, T1021]
     network: { proto: tcp, dst_port: 23, flags: "S", dst_ip: $HOME_NET }
     threshold: { count: 1, seconds: 600, track: by_src, type: limit }
 
@@ -161,21 +164,21 @@ rules:
   - id: NET-1030
     title: SMB from outside the network
     severity: high
-    tags: [exposure, lateral-movement]
+    tags: [exposure, lateral-movement, T1021.002]
     network: { proto: tcp, dst_port: "139,445", flags: "S", src_ip: $EXTERNAL_NET, dst_ip: $HOME_NET }
     threshold: { count: 1, seconds: 600, track: by_src, type: limit }
 
   - id: NET-1031
     title: RDP from outside the network
     severity: medium
-    tags: [exposure]
+    tags: [exposure, T1133, T1021.001]
     network: { proto: tcp, dst_port: 3389, flags: "S", src_ip: $EXTERNAL_NET, dst_ip: $HOME_NET }
     threshold: { count: 1, seconds: 600, track: by_src, type: limit }
 
   - id: NET-1032
     title: Database port reached from outside the network
     severity: medium
-    tags: [exposure]
+    tags: [exposure, T1190]
     network: { proto: tcp, dst_port: "1433,1521,3306,5432,6379,9200,27017", flags: "S", src_ip: $EXTERNAL_NET, dst_ip: $HOME_NET }
     threshold: { count: 1, seconds: 600, track: by_src, type: limit }
 
@@ -183,13 +186,13 @@ rules:
   - id: NET-1040
     title: DNS zone transfer request
     severity: medium
-    tags: [recon, dns]
+    tags: [recon, dns, T1590.002]
     network: { dns: { qtype: AXFR } }
 
   - id: NET-1041
     title: Dynamic DNS domain lookup
     severity: low
-    tags: [dns, c2]
+    tags: [dns, c2, T1568]
     network:
       dns: { query: '\.(duckdns\.org|no-ip\.(com|org|biz|info)|ddns\.net|hopto\.org|zapto\.org|dynu\.(com|net)|freedns\.afraid\.org|ngrok(-free)?\.(io|app)|trycloudflare\.com)$' }
     threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
@@ -197,7 +200,7 @@ rules:
   - id: NET-1042
     title: Cryptocurrency mining pool lookup
     severity: medium
-    tags: [dns, cryptomining, impact]
+    tags: [dns, cryptomining, impact, T1496.001]
     network:
       # Known pools, plus pool hostnames named after a mined coin. A bare
       # "pool." also matched NTP (pool.ntp.org) and many other services.
@@ -207,7 +210,7 @@ rules:
   - id: NET-1043
     title: Tor onion lookup through regular DNS
     severity: medium
-    tags: [dns, tor]
+    tags: [dns, tor, T1090.003]
     network: { dns: { query: '\.onion$' } }
     threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
 
@@ -218,7 +221,7 @@ rules:
   - id: NET-1070
     title: TLS connection to a cryptocurrency mining pool
     severity: high
-    tags: [tls, cryptomining, impact]
+    tags: [tls, cryptomining, impact, T1496.001]
     network:
       # Same names as NET-1042.
       tls: { sni: '(?i)(^|\.)((xmr|monero|eth|etc|rvn|ergo?|kas|zec|ltc|btc)[-.]?(pool|stratum)\.|xmr\.|monero|nanopool\.org|minexmr\.com|2miners\.com|f2pool\.com|supportxmr\.com|hashvault\.pro|moneroocean\.stream|minergate\.com|herominers\.com|unmineable\.com|nicehash\.com|c3pool\.(com|org)|ethermine\.org|viabtc\.(com|net)|antpool\.com|kryptex\.network)' }
@@ -227,7 +230,7 @@ rules:
   - id: NET-1071
     title: TLS connection to a dynamic DNS or tunnelling service
     severity: low
-    tags: [tls, c2]
+    tags: [tls, c2, T1568, T1572]
     description: Often used for C2 and exfiltration; also by developers sharing local servers.
     network:
       tls: { sni: '\.(duckdns\.org|no-ip\.(com|org|biz|info)|ddns\.net|hopto\.org|zapto\.org|dynu\.(com|net)|freedns\.afraid\.org|ngrok(-free)?\.(io|app|dev)|trycloudflare\.com|serveo\.net|localhost\.run|lhr\.life|loca\.lt|pinggy\.(io|link))$' }
@@ -249,7 +252,7 @@ rules:
   - id: NET-1073
     title: DNS over HTTPS to a public resolver
     severity: low
-    tags: [dns, evasion]
+    tags: [dns, evasion, T1572]
     description: Browsers with secure DNS turned on do this too; disable it by policy if local DNS must see every lookup.
     network:
       tls: { sni: '^(dns(64)?\.google(\.com)?|((mozilla|chrome|security|family|1dot1dot1dot1)\.)?cloudflare-dns\.com|one\.one\.one\.one|dns(9|1[0-2])?\.quad9\.net|doh(\.familyshield)?\.opendns\.com|([a-z]+\.)?adguard-dns\.com|dns\.adguard\.com|([a-z0-9-]+\.)?dns\.nextdns\.io|doh\.cleanbrowsing\.org|(dns|doh)\.mullvad\.net|(dns|freedns)\.controld\.com|doh\.dns\.sb|dns\.alidns\.com|doh\.pub)$' }
@@ -258,7 +261,7 @@ rules:
   - id: NET-1074
     title: DNS over TLS or QUIC (port 853)
     severity: low
-    tags: [dns, evasion]
+    tags: [dns, evasion, T1071.004]
     description: Android "Private DNS" and some resolvers' apps use this.
     network: { dst_port: 853, dst_ip: $EXTERNAL_NET }
     threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
@@ -267,7 +270,7 @@ rules:
   - id: NET-1050
     title: Reverse shell command in traffic
     severity: critical
-    tags: [execution, c2, reverse-shell]
+    tags: [execution, c2, reverse-shell, T1059.004]
     network:
       proto: tcp
       regex: '(?i)(bash\s+-i\s+>&\s*/dev/tcp/|/bin/(ba)?sh\s+-i|nc(at)?\s+(-\w+\s+)*-e\s+/bin/(ba)?sh|python[23]?\s+-c\s+.{0,40}socket.{0,80}(subprocess|pty\.spawn)|socat\s+.*exec:)'
@@ -275,7 +278,7 @@ rules:
   - id: NET-1051
     title: Encoded PowerShell command
     severity: high
-    tags: [execution, powershell]
+    tags: [execution, powershell, T1059.001, T1027.010]
     network:
       proto: tcp
       regex: '(?i)powershell(\.exe)?\s+(-\w+\s+)*-e(nc(odedcommand)?)?\s+[A-Za-z0-9+/=]{20,}'
@@ -283,14 +286,14 @@ rules:
   - id: NET-1052
     title: Cryptocurrency mining protocol (Stratum)
     severity: high
-    tags: [cryptomining, impact]
+    tags: [cryptomining, impact, T1496.001]
     network: { proto: tcp, regex: '"method"\s*:\s*"(mining\.(subscribe|authorize|submit)|login)".{0,200}(xmrig|agent|pass|params)' }
     threshold: { count: 1, seconds: 3600, track: by_src, type: limit }
 
   - id: NET-1053
     title: Executable download over HTTP
     severity: low
-    tags: [delivery]
+    tags: [delivery, T1105]
     network:
       proto: tcp
       http: { uri: '(?i)\.(exe|dll|scr|ps1|hta|msi|bat|vbs|jar|elf|sh)(\?|$)' }
@@ -298,6 +301,6 @@ rules:
   - id: NET-1060
     title: Oversized ICMP payload (possible tunnel)
     severity: medium
-    tags: [exfiltration, tunnel]
+    tags: [exfiltration, tunnel, T1095]
     network: { proto: icmp, min_payload: 1000 }
     threshold: { count: 5, seconds: 60, track: by_src, type: threshold }

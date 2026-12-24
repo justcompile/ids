@@ -154,7 +154,7 @@ impl NetDetector for PortScanDetector {
                     .src(pkt.src_ip, None)
                     .dst(pkt.dst_ip, None)
                     .proto(proto)
-                    .tags(["recon", "portscan"])
+                    .tags(["recon", "portscan", "T1046"])
                     .description(format!(
                         "{} probed {} distinct {} ports on {} in {:.1}s; {:.0}% unanswered",
                         pkt.src_ip,
@@ -190,7 +190,7 @@ impl NetDetector for PortScanDetector {
                     .src(pkt.src_ip, None)
                     .dst(pkt.dst_ip, Some(pkt.dst_port))
                     .proto(proto)
-                    .tags(["recon", "sweep"])
+                    .tags(["recon", "sweep", "T1046"])
                     .description(format!(
                         "{} probed {}/{} on {} distinct hosts; {:.0}% unanswered",
                         pkt.src_ip,

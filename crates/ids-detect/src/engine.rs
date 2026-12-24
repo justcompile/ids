@@ -6,6 +6,7 @@ use crate::anomaly::AnomalyDetector;
 use crate::behavior::*;
 use crate::intel::{IntelDetector, IntelFeed, IntelSet};
 use crate::rules::{PacketCtx, RuleSet, ThresholdTracker};
+use crate::suppress::Suppressions;
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
 use ids_net::names::NameCache;
@@ -35,6 +36,8 @@ pub struct EngineSnapshot {
     pub flows_active: usize,
     pub alerts: u64,
     pub alerts_by_detector: BTreeMap<String, u64>,
+    /// Matches silenced by `[[detect.suppress]]`; not counted in `alerts`.
+    pub suppressed: u64,
     pub rules_network: usize,
     pub rules_host: usize,
     pub anomaly_hosts: usize,
@@ -51,8 +54,30 @@ pub struct Talker {
 
 const MAX_TALKERS: usize = 50_000;
 
+/// Drops the suppressed alerts a detector just added (those from `before`
+/// on) and counts the rest.
+fn settle(suppress: &Suppressions, stats: &mut EngineSnapshot, detector: &str, before: usize, out: &mut Vec<Alert>) {
+    if out.len() == before {
+        return;
+    }
+    if !suppress.is_empty() {
+        let raised = out.len();
+        let mut i = 0;
+        out.retain(|a| {
+            i += 1;
+            i <= before || !suppress.matches_alert(a)
+        });
+        stats.suppressed += (raised - out.len()) as u64;
+    }
+    let n = (out.len() - before) as u64;
+    if n > 0 {
+        *stats.alerts_by_detector.entry(detector.into()).or_default() += n;
+    }
+}
+
 pub struct Engine {
     rules: RuleSet,
+    suppress: Suppressions,
     thresholds: ThresholdTracker,
     flows: FlowTable,
     net: Vec<Box<dyn NetDetector>>,
@@ -97,10 +122,12 @@ impl Engine {
         let anomaly =
             if cfg.anomaly.enabled { Some(AnomalyDetector::new(cfg.anomaly.clone(), &cfg.vars)?) } else { None };
         let intel = if cfg.intel.lists.is_empty() { None } else { Some(IntelDetector::new(&cfg.intel, &cfg.vars)?) };
+        let suppress = Suppressions::compile(&cfg.suppress, &cfg.vars)?;
         let stats =
             EngineSnapshot { rules_network: rules.net.len(), rules_host: rules.host.len(), ..Default::default() };
         Ok(Engine {
             rules,
+            suppress,
             thresholds: ThresholdTracker::default(),
             flows: FlowTable::new(cfg.flow_timeout_secs as f64, cfg.max_flows),
             net,
@@ -118,12 +145,19 @@ impl Engine {
         })
     }
 
-    /// Swaps in a new rule set (e.g. after a reload) keeping all other state.
+    /// Swaps in a new rule set (e.g. after a reload) keeping all other state,
+    /// including the rate limits of rules whose threshold did not change.
     pub fn replace_rules(&mut self, rules: RuleSet) {
         self.stats.rules_network = rules.net.len();
         self.stats.rules_host = rules.host.len();
-        self.rules = rules;
-        self.thresholds = ThresholdTracker::default();
+        let old = std::mem::replace(&mut self.rules, rules);
+        let (old, new) = (old.thresholds(), self.rules.thresholds());
+        self.thresholds.retain_rules(|id| new.get(id).is_some_and(|t| old.get(id) == Some(t)));
+    }
+
+    /// Swaps in a new suppression list, keeping all other state.
+    pub fn replace_suppressions(&mut self, suppress: Suppressions) {
+        self.suppress = suppress;
     }
 
     pub fn process_packet(&mut self, pkt: &Packet, out: &mut Vec<Alert>) {
@@ -170,6 +204,12 @@ impl Engine {
             if !rule.matches(&mut cx) {
                 continue;
             }
+            // Checked before the threshold: a silenced source must not use up
+            // a limit it shares with others (`track: by_dst` or `by_rule`).
+            if self.suppress.matches(&rule.meta.id, Some(pkt.src_ip), Some(pkt.dst_ip)) {
+                self.stats.suppressed += 1;
+                continue;
+            }
             let fire = match &rule.meta.threshold {
                 Some(t) => self.thresholds.check(&rule.meta.id, t, Some(pkt.src_ip), Some(pkt.dst_ip), now).map(Some),
                 None => Some(None),
@@ -188,27 +228,21 @@ impl Engine {
         for det in &mut self.net {
             let before = out.len();
             det.on_packet(pkt, &flow, out);
-            if out.len() > before {
-                *self.stats.alerts_by_detector.entry(det.name().into()).or_default() += (out.len() - before) as u64;
-            }
+            settle(&self.suppress, &mut self.stats, det.name(), before, out);
         }
 
         // Threat intel.
         if let Some(intel) = &mut self.intel {
             let before = out.len();
             intel.on_packet(pkt, &flow, out);
-            if out.len() > before {
-                *self.stats.alerts_by_detector.entry("intel".into()).or_default() += (out.len() - before) as u64;
-            }
+            settle(&self.suppress, &mut self.stats, "intel", before, out);
         }
 
         // Anomaly.
         if let Some(an) = &mut self.anomaly {
             let before = out.len();
             an.on_packet(pkt, &flow, out);
-            if out.len() > before {
-                *self.stats.alerts_by_detector.entry("anomaly".into()).or_default() += (out.len() - before) as u64;
-            }
+            settle(&self.suppress, &mut self.stats, "anomaly", before, out);
         }
 
         if now - self.last_expire >= 1.0 {
@@ -239,6 +273,10 @@ impl Engine {
                 HostEvent::Auth { src_ip, .. } => *src_ip,
                 _ => None,
             };
+            if self.suppress.matches(&rule.meta.id, src, None) {
+                self.stats.suppressed += 1;
+                continue;
+            }
             let fire = match &rule.meta.threshold {
                 Some(t) => self.thresholds.check(&rule.meta.id, t, src, None, now).map(Some),
                 None => Some(None),
@@ -255,9 +293,7 @@ impl Engine {
         for det in &mut self.host {
             let before = out.len();
             det.on_event(ev, out);
-            if out.len() > before {
-                *self.stats.alerts_by_detector.entry(det.name().into()).or_default() += (out.len() - before) as u64;
-            }
+            settle(&self.suppress, &mut self.stats, det.name(), before, out);
         }
         self.maybe_gc(now);
         self.stats.alerts += (out.len() - start) as u64;
@@ -268,11 +304,8 @@ impl Engine {
         if let Some(an) = &mut self.anomaly {
             let before = out.len();
             an.flush(out);
-            let n = (out.len() - before) as u64;
-            if n > 0 {
-                *self.stats.alerts_by_detector.entry("anomaly".into()).or_default() += n;
-                self.stats.alerts += n;
-            }
+            settle(&self.suppress, &mut self.stats, "anomaly", before, out);
+            self.stats.alerts += (out.len() - before) as u64;
         }
     }
 

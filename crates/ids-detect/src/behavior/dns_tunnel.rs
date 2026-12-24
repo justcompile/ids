@@ -113,7 +113,7 @@ impl NetDetector for DnsTunnelDetector {
                     .src(pkt.src_ip, Some(pkt.src_port))
                     .dst(pkt.dst_ip, Some(pkt.dst_port))
                     .proto(pkt.transport.name())
-                    .tags(["exfiltration", "dns", "c2"])
+                    .tags(["exfiltration", "dns", "c2", "T1071.004"])
                     .description(format!("{} queried {name}: {}", pkt.src_ip, reasons.join(", ")))
                     .detail("query", name)
                     .detail("qtype", qtype)
@@ -144,7 +144,7 @@ impl NetDetector for DnsTunnelDetector {
                         .src(pkt.src_ip, None)
                         .dst(pkt.dst_ip, Some(pkt.dst_port))
                         .proto(pkt.transport.name())
-                        .tags(["exfiltration", "dns", "c2"])
+                        .tags(["exfiltration", "dns", "c2", "T1071.004", "T1572"])
                         .description(format!(
                             "{} queried {n} distinct subdomains of {base} within {}s",
                             pkt.src_ip, self.cfg.window_secs
