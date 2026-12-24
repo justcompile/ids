@@ -13,6 +13,8 @@
 //! Alongside them, [`intel`] matches known-bad addresses, domains and JA4
 //! fingerprints from threat-intelligence lists.
 //!
+//! Alerts matching a [`suppress`] entry are dropped before they are counted.
+//!
 //! [`Engine`] wires them together and keeps statistics.
 
 pub mod anomaly;
@@ -20,7 +22,9 @@ pub mod behavior;
 pub mod engine;
 pub mod intel;
 pub mod rules;
+pub mod suppress;
 pub mod window;
 
 pub use engine::{Engine, EngineSnapshot};
 pub use rules::{load_rules, RuleSet};
+pub use suppress::Suppressions;

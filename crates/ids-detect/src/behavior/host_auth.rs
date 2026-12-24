@@ -38,7 +38,7 @@ impl HostDetector for HostAuthDetector {
         let base = |sev, id: &str, title: &str| {
             let mut a = Alert::new(AlertSource::Host, DetectionKind::Behavior, sev, id, title)
                 .at(*ts)
-                .tags(["credential-access", "bruteforce"])
+                .tags(["credential-access", "bruteforce", "T1110"])
                 .detail("service", service)
                 .detail("last_line", line);
             if let Some(ip) = src_ip {
@@ -83,6 +83,7 @@ impl HostDetector for HostAuthDetector {
                                     "{service} login as {} from {key} succeeded after {n} failures",
                                     user.as_deref().unwrap_or("?")
                                 ))
+                                .tags(["T1078"])
                                 .detail("failures_before_success", n)
                                 .detail("user", user)
                                 .detail("attempted_users", users.iter().take(20).collect::<Vec<_>>()),

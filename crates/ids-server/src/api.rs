@@ -26,6 +26,7 @@ pub fn router(state: Arc<ServerState>) -> Router {
         .route("/api/stats", get(stats))
         .route("/api/stream", get(stream))
         .route("/api/ingest", post(ingest))
+        .route("/api/rules/reload", post(reload_rules))
         .layer(DefaultBodyLimit::max(16 * 1024 * 1024))
         .with_state(state)
 }
@@ -139,6 +140,28 @@ async fn ingest(State(st): State<Arc<ServerState>>, headers: HeaderMap, Json(bat
     Json(serde_json::json!({ "accepted": n })).into_response()
 }
 
+/// Unlike ingest this is never open: without a token, any web page the user
+/// visits could post here, so a token must be configured.
+async fn reload_rules(State(st): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if st.token.is_none() {
+        return (StatusCode::FORBIDDEN, "set server.token to enable this endpoint, or send the process SIGHUP")
+            .into_response();
+    }
+    if !authorized(&st, &headers) {
+        return (StatusCode::UNAUTHORIZED, "invalid or missing bearer token").into_response();
+    }
+    match tokio::task::spawn_blocking(move || st.reload()).await {
+        Ok(Some(Ok(summary))) => Json(summary).into_response(),
+        Ok(Some(Err(e))) => {
+            tracing::error!("reload failed, keeping the current rules: {e:#}");
+            (StatusCode::UNPROCESSABLE_ENTITY, format!("{e:#}")).into_response()
+        }
+        Ok(None) => (StatusCode::CONFLICT, "no detection engine in this process; reload the remote sensors instead")
+            .into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "reload crashed").into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,6 +239,42 @@ mod tests {
         assert!(html.contains("<title>"));
         assert_eq!(missing, Some(404));
         stop.send(()).ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reload_needs_a_token_and_an_engine() {
+        async fn post(base: &str, auth: Option<&str>) -> Result<serde_json::Value, u16> {
+            let url = format!("{base}/api/rules/reload");
+            let auth = auth.map(|t| format!("Bearer {t}"));
+            tokio::task::spawn_blocking(move || {
+                let mut req = ureq::post(&url);
+                if let Some(a) = auth {
+                    req = req.header("Authorization", &a);
+                }
+                match req.send_empty() {
+                    Ok(r) => Ok(r.into_body().read_json().unwrap()),
+                    Err(ureq::Error::StatusCode(c)) => Err(c),
+                    Err(e) => panic!("{e}"),
+                }
+            })
+            .await
+            .unwrap()
+        }
+        let (open, st, _stop) = start(None).await;
+        st.on_reload(|| panic!("must not run without a token"));
+        assert_eq!(post(&open, None).await, Err(403));
+
+        let (base, st, _stop) = start(Some("s3cret")).await;
+        assert_eq!(post(&base, None).await, Err(401));
+        assert_eq!(post(&base, Some("nope")).await, Err(401));
+        assert_eq!(post(&base, Some("s3cret")).await, Err(409), "collector only");
+        let fail = std::sync::atomic::AtomicBool::new(false);
+        st.on_reload(move || {
+            anyhow::ensure!(!fail.swap(true, std::sync::atomic::Ordering::SeqCst), "bad rule");
+            Ok(serde_json::json!({ "rules_network": 3 }))
+        });
+        assert_eq!(post(&base, Some("s3cret")).await.unwrap()["rules_network"], 3);
+        assert_eq!(post(&base, Some("s3cret")).await, Err(422));
     }
 
     #[tokio::test(flavor = "multi_thread")]

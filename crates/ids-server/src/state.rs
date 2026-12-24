@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 use tokio::sync::{broadcast, watch};
 
@@ -65,6 +65,9 @@ impl AlertFilter {
     }
 }
 
+/// Reloads the in-process engine's rules and describes the result.
+type ReloadFn = Box<dyn Fn() -> anyhow::Result<serde_json::Value> + Send + Sync>;
+
 pub struct ServerState {
     alerts: RwLock<VecDeque<Arc<Alert>>>,
     max_alerts: usize,
@@ -76,6 +79,8 @@ pub struct ServerState {
     pub started_at: DateTime<Utc>,
     /// Flips to true when the server begins shutting down; ends live streams.
     shutdown: watch::Sender<bool>,
+    /// Unset when this process only collects.
+    reload: OnceLock<ReloadFn>,
 }
 
 /// Sensors not heard from for this long are shown as offline.
@@ -94,7 +99,18 @@ impl ServerState {
             started: Instant::now(),
             started_at: Utc::now(),
             shutdown: watch::Sender::new(false),
+            reload: OnceLock::new(),
         })
+    }
+
+    /// Sets what `POST /api/rules/reload` does. Only the first call counts.
+    pub fn on_reload(&self, f: impl Fn() -> anyhow::Result<serde_json::Value> + Send + Sync + 'static) {
+        let _ = self.reload.set(Box::new(f));
+    }
+
+    /// Reloads rules (blocking); `None` when no engine runs in this process.
+    pub fn reload(&self) -> Option<anyhow::Result<serde_json::Value>> {
+        self.reload.get().map(|f| f())
     }
 
     /// Ends every open `/api/stream` response so graceful shutdown is not

@@ -122,7 +122,7 @@ impl NetDetector for BeaconDetector {
             .src(pkt.src_ip, None)
             .dst(pkt.dst_ip, Some(pkt.dst_port))
             .proto(pkt.transport.name())
-            .tags(["c2", "beacon"])
+            .tags(["c2", "beacon", "T1071"])
             .description(format!(
                 "{} connected to {}:{} {} times every {:.1}s (jitter {:.1}%)",
                 pkt.src_ip,

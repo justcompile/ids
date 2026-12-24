@@ -20,7 +20,7 @@ rules:
   - id: HOST-2001
     title: Reverse shell process
     severity: critical
-    tags: [execution, reverse-shell]
+    tags: [execution, reverse-shell, T1059.004]
     host:
       event: process
       match: { cmdline: '(?i)(bash\s+-i\s+>&\s*/dev/tcp/|/dev/tcp/\d+\.\d+\.\d+\.\d+/\d+|\bn(c|cat)\b.*\s-e\s|socat\s+.*exec:|python[23]?\s+-c\s+.{0,40}socket.{0,80}(subprocess|pty\.spawn)|mkfifo\s+\S+;\s*(nc|cat))' }
@@ -28,7 +28,7 @@ rules:
   - id: HOST-2002
     title: Download piped to shell
     severity: high
-    tags: [execution, delivery]
+    tags: [execution, delivery, T1059.004, T1105]
     host:
       event: process
       match: { cmdline: '(?i)\b(curl|wget|fetch)\b[^|;]*\|\s*(sudo\s+)?(ba|z|da)?sh\b' }
@@ -44,7 +44,7 @@ rules:
   - id: HOST-2004
     title: Netcat-style listener or relay
     severity: high
-    tags: [c2, lateral-movement]
+    tags: [c2, lateral-movement, T1095]
     host:
       event: process
       match: { name: '^(nc|ncat|netcat|socat)$', cmdline: '\s-(l|e|c|lvp|lnvp|nlvp)\b|\sexec:' }
@@ -52,7 +52,7 @@ rules:
   - id: HOST-2005
     title: Credential store access
     severity: high
-    tags: [credential-access]
+    tags: [credential-access, T1555.001, T1003.008]
     host:
       event: process
       match: { cmdline: '(?i)(security\s+(dump-keychain|find-(generic|internet)-password\s.*-[wg])|cat\s+/etc/shadow|unshadow|mimikatz|lazagne|/\.aws/credentials|login\.keychain)' }
@@ -60,7 +60,7 @@ rules:
   - id: HOST-2006
     title: Base64-decoded payload executed
     severity: high
-    tags: [execution, defense-evasion]
+    tags: [execution, defense-evasion, T1140, T1059.004]
     host:
       event: process
       match: { cmdline: '(?i)base64\s+(-d|--decode|-D)\b.*\|\s*(ba|z)?sh\b|echo\s+[A-Za-z0-9+/=]{40,}\s*\|\s*base64' }
@@ -68,7 +68,7 @@ rules:
   - id: HOST-2007
     title: Security controls disabled
     severity: high
-    tags: [defense-evasion]
+    tags: [defense-evasion, T1685, T1686]
     host:
       event: process
       match: { cmdline: '(?i)(spctl\s+--master-disable|csrutil\s+disable|setenforce\s+0|systemctl\s+(stop|disable|mask)\s+(auditd|apparmor|firewalld|ufw|falco|osqueryd)|ufw\s+disable|iptables\s+-F|defaults\s+write\s+.*com\.apple\.alf\s+globalstate\s+-int\s+0)' }
@@ -76,7 +76,7 @@ rules:
   - id: HOST-2008
     title: Shell history tampering
     severity: medium
-    tags: [defense-evasion]
+    tags: [defense-evasion, T1070.003, T1690]
     host:
       event: process
       match: { cmdline: '(history\s+-c|unset\s+HISTFILE|HISTFILE=/dev/null|rm\s+(-\w+\s+)*\S*\.(bash|zsh)_history|ln\s+-sf?\s+/dev/null\s+\S*_history)' }
@@ -84,7 +84,7 @@ rules:
   - id: HOST-2009
     title: Persistence installed via launchctl/crontab/systemctl
     severity: low
-    tags: [persistence]
+    tags: [persistence, T1543, T1053.003]
     host:
       event: process
       match: { cmdline: '(launchctl\s+(load|bootstrap)\s|crontab\s+(-\w\s+)*[^-\s]|systemctl\s+(--user\s+)?enable\s)' }
@@ -93,7 +93,7 @@ rules:
   - id: HOST-2020
     title: Sudoers configuration changed
     severity: high
-    tags: [privilege-escalation, persistence]
+    tags: [privilege-escalation, persistence, T1548.003]
     host:
       event: file
       match: { path: '^/etc/sudoers(\.d/.*)?$', change: '^(created|modified|permissions)$' }
@@ -101,7 +101,7 @@ rules:
   - id: HOST-2021
     title: SSH authorized_keys changed
     severity: high
-    tags: [persistence]
+    tags: [persistence, T1098.004]
     host:
       event: file
       match: { path: '/\.ssh/authorized_keys2?$', change: '^(created|modified)$' }
@@ -109,7 +109,7 @@ rules:
   - id: HOST-2022
     title: Dynamic linker preload configured
     severity: critical
-    tags: [persistence, defense-evasion]
+    tags: [persistence, defense-evasion, T1574.006]
     host:
       event: file
       match: { path: '^/etc/ld\.so\.preload$', change: '^(created|modified)$' }
@@ -118,7 +118,7 @@ rules:
   - id: HOST-2030
     title: Root login over SSH
     severity: medium
-    tags: [initial-access]
+    tags: [initial-access, T1078.003, T1021.004]
     host:
       event: auth
       match: { service: '^sshd$', outcome: '^success$', user: '^root$' }
@@ -135,7 +135,7 @@ rules:
   - id: HOST-2032
     title: sudo authentication failure
     severity: low
-    tags: [privilege-escalation]
+    tags: [privilege-escalation, T1548.003]
     host:
       event: auth
       match: { service: '^sudo$', outcome: '^failure$' }

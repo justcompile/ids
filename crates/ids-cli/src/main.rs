@@ -1,16 +1,18 @@
 //! `ids` – a network and host intrusion detection system.
 
 mod pipeline;
+mod reload;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
-use crossbeam_channel::{bounded, Sender};
+use crossbeam_channel::{bounded, Receiver, Sender};
 use ids_core::config::Config;
 use ids_core::sink::{AlertSink, FnSink};
 use ids_core::{Alert, Severity};
-use ids_detect::{Engine, EngineSnapshot};
+use ids_detect::{Engine, EngineSnapshot, RuleSet, Suppressions};
 use ids_net::Packet;
 use pipeline::{SinkOptions, StatsFn};
+use reload::{Reloader, Update};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -161,6 +163,9 @@ enum RulesCmd {
     List,
 }
 
+/// Read from the working directory when `--config` is not given.
+const DEFAULT_CONFIG: &str = "ids.toml";
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 fn install_ctrlc(notify: Option<Arc<tokio::sync::Notify>>) -> anyhow::Result<()> {
@@ -195,15 +200,35 @@ fn main() {
     }
 }
 
-fn load_config(cli: &Cli) -> anyhow::Result<Config> {
-    let mut cfg = match &cli.config {
-        Some(p) => Config::load(p)?,
-        None if Path::new("ids.toml").exists() => {
-            tracing::info!("using ./ids.toml");
-            Config::load(Path::new("ids.toml"))?
-        }
-        None => Config::default(),
-    };
+/// Where the configuration came from, kept so it can be read again.
+struct Origin {
+    path: Option<PathBuf>,
+    cli_rules: Vec<PathBuf>,
+    /// The file's contents, without command-line overrides.
+    file: Config,
+}
+
+impl Origin {
+    fn load(cli: &Cli) -> anyhow::Result<Origin> {
+        let path = match &cli.config {
+            Some(p) => Some(p.clone()),
+            None if Path::new(DEFAULT_CONFIG).exists() => {
+                tracing::info!("using ./{DEFAULT_CONFIG}");
+                Some(PathBuf::from(DEFAULT_CONFIG))
+            }
+            None => None,
+        };
+        let file = path.as_deref().map(Config::load).transpose()?.unwrap_or_default();
+        Ok(Origin { path, cli_rules: cli.rules.clone(), file })
+    }
+
+    fn reloader(self, rules: &RuleSet) -> (Arc<Reloader>, Receiver<Update>) {
+        let had_rules = !rules.net.is_empty() || !rules.host.is_empty();
+        Reloader::new(self.path, self.cli_rules, self.file, had_rules)
+    }
+}
+
+fn apply_overrides(mut cfg: Config, cli: &Cli) -> Config {
     if !cli.rules.is_empty() {
         cfg.general.rules = cli.rules.clone();
     }
@@ -216,11 +241,12 @@ fn load_config(cli: &Cli) -> anyhow::Result<Config> {
     if let Some(s) = cli.min_severity {
         cfg.general.min_severity = s;
     }
-    Ok(cfg)
+    cfg
 }
 
 fn run(cli: Cli) -> anyhow::Result<()> {
-    let mut cfg = load_config(&cli)?;
+    let origin = Origin::load(&cli)?;
+    let mut cfg = apply_overrides(origin.file.clone(), &cli);
     let explicit_rules = !cli.rules.is_empty() || cli.config.is_some();
     match cli.cmd {
         Cmd::Pcap { files, baseline, learn, json, quiet } => {
@@ -241,11 +267,11 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if bpf.is_some() {
                 cfg.sensor.bpf = bpf;
             }
-            cmd_sensor(&cfg, explicit_rules)
+            cmd_sensor(&cfg, explicit_rules, origin)
         }
         Cmd::Agent { forward, token } => {
             apply_forward(&mut cfg, forward, token);
-            cmd_agent(&cfg, explicit_rules)
+            cmd_agent(&cfg, explicit_rules, origin)
         }
         Cmd::Serve { listen, sensor, agent, replay, replay_speed, token, baseline, quiet } => {
             if let Some(l) = listen {
@@ -257,7 +283,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(b) = baseline {
                 cfg.detect.anomaly.baseline_path = Some(b);
             }
-            cmd_serve(&cfg, explicit_rules, ServeOpts { sensor, agent, replay, replay_speed, quiet })
+            cmd_serve(&cfg, explicit_rules, origin, ServeOpts { sensor, agent, replay, replay_speed, quiet })
         }
         Cmd::Rules { cmd } => cmd_rules(&cfg, cmd),
         Cmd::Intel { cmd } => cmd_intel(&cfg, cmd),
@@ -384,6 +410,9 @@ fn cmd_pcap(cfg: &Config, explicit_rules: bool, files: &[PathBuf], json: bool, q
     let total: u64 = c.0.values().sum();
     let sev: Vec<String> = Severity::ALL.iter().rev().filter_map(|s| c.0.get(s).map(|n| format!("{s} {n}"))).collect();
     writeln!(e, "alerts    {:>10}   {}", total, sev.join(" · "))?;
+    if snap.suppressed > 0 {
+        writeln!(e, "suppressed{:>10}", snap.suppressed)?;
+    }
     let mut by_rule: Vec<_> = c.1.iter().collect();
     by_rule.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
     for ((id, title), n) in by_rule.iter().take(25) {
@@ -474,9 +503,12 @@ fn wait_for_stop() {
     }
 }
 
-fn cmd_sensor(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
+fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Result<()> {
     install_ctrlc(None)?;
-    let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
+    let rules = pipeline::rules(cfg, explicit_rules)?;
+    let (reloader, updates) = origin.reloader(&rules);
+    let engine = Engine::new(&cfg.detect, rules)?;
+    reload::on_sighup(reloader, || STOP.store(true, Ordering::SeqCst))?;
     if let Some(feed) = engine.intel_feed() {
         ids_detect::intel::spawn_refresher(cfg.detect.intel.clone(), feed);
     }
@@ -493,7 +525,7 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
         }
         log(s);
     });
-    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, Some(rx), None, on_stats);
+    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, Some(rx), None, updates, on_stats);
     wait_for_stop();
     let _ = cap.join();
     let _ = eng.join();
@@ -507,9 +539,12 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn cmd_agent(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
+fn cmd_agent(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Result<()> {
     install_ctrlc(None)?;
-    let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
+    let rules = pipeline::rules(cfg, explicit_rules)?;
+    let (reloader, updates) = origin.reloader(&rules);
+    let engine = Engine::new(&cfg.detect, rules)?;
+    reload::on_sighup(reloader, || STOP.store(true, Ordering::SeqCst))?;
     let sinks = pipeline::sinks(cfg, SinkOptions { console: true, alert_log: true, role: "agent", extra: vec![] })?;
     let (tx, rx) = bounded(65_536);
     let agent = ids_host::HostAgent::start(&cfg.agent, tx)?;
@@ -522,7 +557,7 @@ fn cmd_agent(cfg: &Config, explicit_rules: bool) -> anyhow::Result<()> {
         }
         log(s);
     });
-    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, None, Some(rx), on_stats);
+    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, None, Some(rx), updates, on_stats);
     wait_for_stop();
     agent.stop();
     let _ = eng.join();
@@ -572,7 +607,7 @@ fn spawn_replay(files: Vec<PathBuf>, speed: f64, tx: Sender<Packet>) -> std::thr
         .expect("spawn replay thread")
 }
 
-fn cmd_serve(cfg: &Config, explicit_rules: bool, opts: ServeOpts) -> anyhow::Result<()> {
+fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts) -> anyhow::Result<()> {
     let notify = Arc::new(tokio::sync::Notify::new());
     install_ctrlc(Some(notify.clone()))?;
     let state = ids_server::ServerState::new(cfg.server.max_alerts, cfg.server.token.clone());
@@ -607,7 +642,16 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, opts: ServeOpts) -> anyhow::Res
     let mut engine_handle = None;
     let mut host_agent = None;
     if !roles.is_empty() {
-        let engine = Engine::new(&cfg.detect, pipeline::rules(cfg, explicit_rules)?)?;
+        let rules = pipeline::rules(cfg, explicit_rules)?;
+        let (reloader, updates) = origin.reloader(&rules);
+        let engine = Engine::new(&cfg.detect, rules)?;
+        let r = reloader.clone();
+        state.on_reload(move || Ok(serde_json::to_value(r.reload()?)?));
+        let n = notify.clone();
+        reload::on_sighup(reloader, move || {
+            STOP.store(true, Ordering::SeqCst);
+            n.notify_one();
+        })?;
         tracing::info!("detectors: {}", engine.active_detectors().join(", "));
         if let Some(feed) = engine.intel_feed() {
             ids_detect::intel::spawn_refresher(cfg.detect.intel.clone(), feed);
@@ -643,7 +687,7 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, opts: ServeOpts) -> anyhow::Res
         let st = state.clone();
         st.touch_sensor(&name, role, None, true);
         let on_stats: StatsFn = Box::new(move |s| st.touch_sensor(&name, role, Some(snapshot_json(s, &drops)), true));
-        engine_handle = Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, on_stats));
+        engine_handle = Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, updates, on_stats));
     } else {
         tracing::info!("collector only: waiting for remote sensors and agents on /api/ingest");
     }
@@ -734,14 +778,16 @@ fn cmd_intel(cfg: &Config, cmd: IntelCmd) -> anyhow::Result<()> {
 
 fn cmd_rules(cfg: &Config, cmd: RulesCmd) -> anyhow::Result<()> {
     let set = ids_detect::load_rules(&cfg.general.rules, &cfg.detect.vars)?;
+    let suppress = Suppressions::compile(&cfg.detect.suppress, &cfg.detect.vars)?;
     match cmd {
         RulesCmd::Check => {
             println!(
-                "OK: {} network and {} host rules ({} disabled) in {} files",
+                "OK: {} network and {} host rules ({} disabled) in {} files, {} suppressions",
                 set.net.len(),
                 set.host.len(),
                 set.disabled,
-                set.sources.len()
+                set.sources.len(),
+                suppress.len()
             );
         }
         RulesCmd::List => {
