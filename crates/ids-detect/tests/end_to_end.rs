@@ -239,3 +239,70 @@ fn encrypted_dns_is_flagged_and_alerts_name_their_destination() {
     );
     assert!(out[0].summary().ends_with("192.168.1.20:50001 -> 8.8.8.8:443 (dns.google) [tcp]"), "{}", out[0].summary());
 }
+
+#[test]
+fn threat_intel_lists_name_the_c2_and_ignore_home_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let c2 = dir.path().join("c2.txt");
+    // The synthetic beacon's address and domain (looked up as a subdomain),
+    // and a bogon list whose private ranges cover every synthetic client.
+    std::fs::write(&c2, "# test feed\n185.220.101.45\n0.0.0.0 cdn-sync.example\n").unwrap();
+    let bogons = dir.path().join("bogons.txt");
+    std::fs::write(&bogons, "10.0.0.0/8\n192.168.0.0/16\n").unwrap();
+    let mut cfg = DetectConfig::default();
+    for (name, path) in [("test-c2", &c2), ("bogons", &bogons)] {
+        cfg.intel.lists.push(ids_core::config::IntelListConfig {
+            name: name.into(),
+            path: Some(path.clone()),
+            url: None,
+            severity: Severity::High,
+        });
+    }
+    let rules = load_rules(&[shipped_rules()], &cfg.vars).unwrap();
+    let mut engine = Engine::new(&cfg, rules).unwrap();
+    assert_eq!(engine.intel().unwrap().len(), 4);
+    let (frames, _) = generate(&SynthOptions::default());
+    let mut out = Vec::new();
+    for (t, data) in frames {
+        let pkt = decode(LinkType::Ethernet, ids_core::util::secs_to_ts(t), &data, data.len()).unwrap();
+        engine.process_packet(&pkt, &mut out);
+    }
+    let intel: Vec<String> = out
+        .iter()
+        .filter(|a| a.rule_id.starts_with("INTEL-"))
+        .map(|a| {
+            format!(
+                "{} {} {} {} {}",
+                a.rule_id,
+                a.src_ip.unwrap(),
+                a.details["intel"]["indicator"].as_str().unwrap(),
+                a.details["intel"]["field"].as_str().unwrap(),
+                a.dst_name.as_deref().unwrap_or("-")
+            )
+        })
+        .collect();
+    // Once each: the beacon reconnects every minute but alerts are
+    // suppressed for an hour per host and indicator.
+    assert_eq!(
+        intel,
+        [
+            "INTEL-DOMAIN 10.0.0.25 cdn-sync.example dns.query -",
+            "INTEL-IP 10.0.0.25 185.220.101.45 dst_ip telemetry.cdn-sync.example",
+        ]
+    );
+    assert_eq!(engine.snapshot().alerts_by_detector["intel"], 2);
+    assert_eq!(engine.snapshot().intel_indicators, 4);
+}
+
+#[test]
+fn a_missing_local_intel_list_is_an_error() {
+    let mut cfg = DetectConfig::default();
+    cfg.intel.lists.push(ids_core::config::IntelListConfig {
+        name: "gone".into(),
+        path: Some("/nonexistent/list.txt".into()),
+        url: None,
+        severity: Severity::High,
+    });
+    let err = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).err().unwrap();
+    assert!(err.to_string().contains("intel list gone"), "{err}");
+}
