@@ -3,24 +3,16 @@
 //! The ClientHello is the last unencrypted message a client sends, so it is
 //! where encrypted traffic can still be characterised. Modern browsers often
 //! send one larger than a TCP segment (post-quantum key shares), so
-//! [`HelloAssembler`] buffers the first client bytes of a connection until
-//! the message is complete.
+//! [`HelloReader`] collects it from a stream until the message is complete.
 //!
 //! JA4 is by FoxIO (<https://github.com/FoxIO-LLC/ja4>, BSD 3-Clause); this
 //! is an implementation of its specification for TLS over TCP.
 
-use crate::packet::Packet;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::net::IpAddr;
 
 /// Largest ClientHello we reassemble. Real ones are well under 4 KiB.
 pub const MAX_HELLO_BYTES: usize = 32 * 1024;
-/// Connections with an incomplete ClientHello tracked at once.
-const MAX_PENDING: usize = 4096;
-/// Give up on an incomplete ClientHello after this long.
-const PENDING_TIMEOUT_SECS: f64 = 10.0;
 
 const HANDSHAKE: u8 = 22;
 const CLIENT_HELLO: u8 = 1;
@@ -77,37 +69,47 @@ pub fn looks_like_handshake(payload: &[u8]) -> bool {
 /// Parses a ClientHello from the start of a client's TCP stream. The
 /// message may span several TLS records.
 pub fn parse_client_hello(stream: &[u8]) -> Parsed {
+    match client_hello_message(stream) {
+        Ok(msg) => parse_handshake(&msg, 't'),
+        Err(why) => why,
+    }
+}
+
+/// The ClientHello message at the start of a stream, without its record
+/// headers; or `Incomplete` or `Invalid`.
+fn client_hello_message(stream: &[u8]) -> Result<Vec<u8>, Parsed> {
     if !looks_like_handshake(stream) {
-        return Parsed::Invalid;
+        return Err(Parsed::Invalid);
     }
     // Collect handshake bytes from consecutive records until the message is whole.
     let mut msg = Vec::new();
     let mut pos = 0;
     let mut want: Option<usize> = None;
     while want.is_none_or(|w| msg.len() < w) {
-        let Some(hdr) = stream.get(pos..pos + 5) else { return Parsed::Incomplete };
+        let Some(hdr) = stream.get(pos..pos + 5) else { return Err(Parsed::Incomplete) };
         if hdr[0] != HANDSHAKE || hdr[1] != 3 {
-            return Parsed::Invalid;
+            return Err(Parsed::Invalid);
         }
         let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
         if len == 0 || len > 16 * 1024 + 2048 {
-            return Parsed::Invalid;
+            return Err(Parsed::Invalid);
         }
-        let Some(body) = stream.get(pos + 5..pos + 5 + len) else { return Parsed::Incomplete };
+        let Some(body) = stream.get(pos + 5..pos + 5 + len) else { return Err(Parsed::Incomplete) };
         msg.extend_from_slice(body);
         pos += 5 + len;
         if want.is_none() && msg.len() >= 4 {
             if msg[0] != CLIENT_HELLO {
-                return Parsed::Invalid;
+                return Err(Parsed::Invalid);
             }
             let n = (msg[1] as usize) << 16 | (msg[2] as usize) << 8 | msg[3] as usize;
             if n > MAX_HELLO_BYTES {
-                return Parsed::Invalid;
+                return Err(Parsed::Invalid);
             }
             want = Some(4 + n);
         }
     }
-    parse_handshake(&msg[..want.unwrap_or(0)], 't')
+    msg.truncate(want.unwrap_or(0));
+    Ok(msg)
 }
 
 /// Parses a ClientHello handshake message (no record header), as carried in
@@ -285,75 +287,55 @@ pub fn ja4(
     format!("{a}_{b}_{c}")
 }
 
-type ConnKey = (IpAddr, u16, IpAddr, u16);
-
-struct Pending {
-    next_seq: u32,
-    buf: Vec<u8>,
-    started: f64,
+/// Whether a handshake may start with `data`, which can be as short as a byte.
+pub fn could_start(data: &[u8]) -> bool {
+    match data {
+        [] => false,
+        [a] => *a == HANDSHAKE,
+        [a, b] => [*a, *b] == [HANDSHAKE, 3],
+        _ => looks_like_handshake(data),
+    }
 }
 
-/// Reassembles ClientHellos that span several TCP segments. Feed it every
-/// TCP packet whose application layer was not already recognised.
-#[derive(Default)]
-pub struct HelloAssembler {
-    pending: HashMap<ConnKey, Pending>,
-    last_gc: f64,
+/// Collects ClientHellos that span several TCP segments, given the segments of
+/// one direction of a stream in order. One can also begin in mid-stream, after
+/// STARTTLS or a proxy's CONNECT.
+#[derive(Debug, Default)]
+pub struct HelloReader {
+    data: Vec<u8>,
 }
 
-impl HelloAssembler {
-    pub fn new() -> Self {
-        Self::default()
+impl HelloReader {
+    /// Memory in use.
+    pub fn cost(&self) -> usize {
+        self.data.capacity()
     }
 
-    /// Connections currently waiting for the rest of a ClientHello.
-    pub fn pending(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Returns the ClientHello once `pkt` completes one.
-    pub fn on_packet(&mut self, pkt: &Packet) -> Option<ClientHello> {
-        if !pkt.is_tcp() || pkt.payload.is_empty() {
+    /// Returns the ClientHello that `segment` completes, unless the segment
+    /// shows all of it. `whole` is false if the segment had earlier bytes, now
+    /// cut off because they were sent before.
+    pub fn segment(&mut self, segment: &[u8], whole: bool) -> Option<ClientHello> {
+        let begins = self.data.is_empty();
+        if begins && !could_start(segment) {
             return None;
         }
-        let now = pkt.ts_secs();
-        if now - self.last_gc > PENDING_TIMEOUT_SECS {
-            self.pending.retain(|_, p| now - p.started <= PENDING_TIMEOUT_SECS);
-            self.last_gc = now;
+        self.data.extend_from_slice(segment);
+        let message = match self.data.len() {
+            1 | 2 if could_start(&self.data) => Err(Parsed::Incomplete),
+            _ => client_hello_message(&self.data),
+        };
+        if message == Err(Parsed::Incomplete) && self.data.len() < MAX_HELLO_BYTES {
+            return None;
         }
-        let key = (pkt.src_ip, pkt.src_port, pkt.dst_ip, pkt.dst_port);
-        if let Some(p) = self.pending.get_mut(&key) {
-            let ahead = pkt.tcp_seq.wrapping_sub(p.next_seq) as i32;
-            if ahead < 0 {
-                return None; // retransmission of bytes we already have
-            }
-            if ahead > 0 || pkt.payload_missing > 0 {
-                self.pending.remove(&key); // gap or cut by snaplen: cannot complete
-                return None;
-            }
-            p.buf.extend_from_slice(&pkt.payload);
-            p.next_seq = p.next_seq.wrapping_add(pkt.payload.len() as u32);
-            return match parse_client_hello(&p.buf) {
-                Parsed::Incomplete if p.buf.len() < MAX_HELLO_BYTES => None,
-                Parsed::Hello(h) => {
-                    self.pending.remove(&key);
-                    Some(h)
-                }
-                _ => {
-                    self.pending.remove(&key);
-                    None
-                }
-            };
+        self.reset();
+        match parse_handshake(&message.ok().filter(|_| !(begins && whole))?, 't') {
+            Parsed::Hello(h) => Some(h),
+            _ => None,
         }
-        if pkt.payload_missing == 0
-            && looks_like_handshake(&pkt.payload)
-            && self.pending.len() < MAX_PENDING
-            && parse_client_hello(&pkt.payload) == Parsed::Incomplete
-        {
-            let next_seq = pkt.tcp_seq.wrapping_add(pkt.payload.len() as u32);
-            self.pending.insert(key, Pending { next_seq, buf: pkt.payload.clone(), started: now });
-        }
-        None
+    }
+
+    pub fn reset(&mut self) {
+        self.data = Vec::new();
     }
 }
 
@@ -568,46 +550,36 @@ mod tests {
         }
     }
 
-    fn seg(seq: u32, payload: &[u8], t: f64) -> Packet {
-        Packet {
-            ts: ids_core::util::secs_to_ts(1_700_000_000.0 + t),
-            src_ip: "192.168.1.20".parse().unwrap(),
-            dst_ip: "203.0.113.5".parse().unwrap(),
-            transport: crate::Transport::Tcp,
-            src_port: 50_000,
-            dst_port: 443,
-            tcp_flags: crate::TcpFlags(crate::TcpFlags::ACK | crate::TcpFlags::PSH),
-            tcp_seq: seq,
-            ttl: 64,
-            wire_len: 54 + payload.len(),
-            payload: payload.to_vec(),
-            payload_missing: 0,
-            app: crate::AppLayer::None,
+    #[test]
+    fn reader_collects_a_hello_however_it_is_cut() {
+        let full = spec_example("split.example");
+        for n in [1, 2, 3, 7, 500, full.len() - 1] {
+            let mut r = HelloReader::default();
+            let mut got: Vec<_> = full.chunks(n).filter_map(|c| r.segment(c, true)).collect();
+            assert_eq!(got.pop().expect("complete").sni.as_deref(), Some("split.example"), "in pieces of {n}");
+            assert!(got.is_empty() && r.cost() == 0);
         }
     }
 
     #[test]
-    fn assembler_joins_segments_in_order() {
-        let full = spec_example("split.example");
-        let (a, b) = full.split_at(1000);
-        let mut asm = HelloAssembler::new();
-        assert!(asm.on_packet(&seg(u32::MAX - 10, a, 0.0)).is_none()); // sequence numbers wrap
-        assert_eq!(asm.pending(), 1);
-        assert!(asm.on_packet(&seg(u32::MAX - 10, a, 0.1)).is_none(), "retransmission ignored");
-        let h = asm.on_packet(&seg((u32::MAX - 10).wrapping_add(1000), b, 0.2)).expect("complete");
-        assert_eq!(h.sni.as_deref(), Some("split.example"));
-        assert_eq!(asm.pending(), 0);
+    fn reader_leaves_out_what_a_segment_shows_whole() {
+        let full = spec_example("whole.example");
+        let mut r = HelloReader::default();
+        assert!(r.segment(&full, true).is_none(), "decoded with the packet");
+        assert!(r.segment(&full, false).is_some(), "cut off a resent segment");
     }
 
     #[test]
-    fn assembler_drops_gaps_and_stale_connections() {
-        let full = spec_example("gap.example");
-        let mut asm = HelloAssembler::new();
-        asm.on_packet(&seg(1, &full[..500], 0.0));
-        assert!(asm.on_packet(&seg(1 + 600, &full[600..], 0.1)).is_none(), "gap");
-        assert_eq!(asm.pending(), 0);
-        asm.on_packet(&seg(1, &full[..500], 1.0));
-        asm.on_packet(&seg(9, b"later", 30.0)); // later traffic triggers expiry
-        assert_eq!(asm.pending(), 0);
+    fn reader_gives_up_on_anything_else() {
+        let mut r = HelloReader::default();
+        let mut huge = vec![HANDSHAKE, 3, 1, 0x40, 0, CLIENT_HELLO, 0, 0x7f, 0xff];
+        huge.resize(5 + 0x4000, 0);
+        for text in [&b"GET / HTTP/1.1"[..], &[HANDSHAKE, 3, 9, 9], &[HANDSHAKE, 3, 3, 0, 4, 2, 0, 0, 0], &huge] {
+            for c in text.chunks(1).chain(huge.chunks(1400)) {
+                assert!(r.segment(c, true).is_none());
+                assert!(r.cost() <= 2 * MAX_HELLO_BYTES);
+            }
+            r.reset();
+        }
     }
 }

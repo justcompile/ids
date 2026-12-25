@@ -7,6 +7,7 @@ mod file_integrity;
 mod host_auth;
 mod portscan;
 mod synflood;
+mod tcp_overlap;
 
 pub use beacon::BeaconDetector;
 pub use bruteforce::BruteForceDetector;
@@ -15,6 +16,7 @@ pub use file_integrity::FileIntegrityDetector;
 pub use host_auth::HostAuthDetector;
 pub use portscan::PortScanDetector;
 pub use synflood::SynFloodDetector;
+pub use tcp_overlap::OverlapDetector;
 
 use ids_core::{Alert, HostEvent};
 use ids_net::{FlowUpdate, Packet};

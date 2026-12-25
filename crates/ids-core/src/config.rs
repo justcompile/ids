@@ -107,6 +107,7 @@ pub struct DetectConfig {
     pub vars: BTreeMap<String, String>,
     pub portscan: PortScanConfig,
     pub synflood: SynFloodConfig,
+    pub tcp_overlap: TcpOverlapConfig,
     pub bruteforce: BruteForceConfig,
     pub dns_tunnel: DnsTunnelConfig,
     pub beacon: BeaconConfig,
@@ -132,6 +133,7 @@ impl Default for DetectConfig {
             vars,
             portscan: Default::default(),
             synflood: Default::default(),
+            tcp_overlap: Default::default(),
             bruteforce: Default::default(),
             dns_tunnel: Default::default(),
             beacon: Default::default(),
@@ -177,6 +179,21 @@ pub struct SynFloodConfig {
 impl Default for SynFloodConfig {
     fn default() -> Self {
         SynFloodConfig { enabled: true, window_secs: 5, syn_per_sec: 200.0, cooldown_secs: 120 }
+    }
+}
+
+/// Bytes of a TCP stream resent with different content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TcpOverlapConfig {
+    pub enabled: bool,
+    /// Per pair of hosts.
+    pub cooldown_secs: u64,
+}
+
+impl Default for TcpOverlapConfig {
+    fn default() -> Self {
+        TcpOverlapConfig { enabled: true, cooldown_secs: 300 }
     }
 }
 

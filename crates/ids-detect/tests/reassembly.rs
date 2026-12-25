@@ -4,7 +4,7 @@
 use ids_core::config::DetectConfig;
 use ids_core::Alert;
 use ids_detect::{load_rules, Engine, RuleSet};
-use ids_net::http;
+use ids_net::{http, tls};
 use ids_net::{AppLayer, Packet, TcpFlags, Transport};
 
 const ISN: u32 = u32::MAX - 20; // wraps around within every stream
@@ -45,7 +45,10 @@ fn packet(port: u16, seq: u32, flags: u8, data: &[u8], n: usize) -> Packet {
         wire_len: 54 + data.len(),
         payload: data.to_vec(),
         payload_missing: 0,
-        app: http::parse(data).map_or(AppLayer::None, AppLayer::Http),
+        app: match tls::parse_client_hello(data) {
+            tls::Parsed::Hello(h) => AppLayer::Tls(h),
+            _ => http::parse(data).map_or(AppLayer::None, AppLayer::Http),
+        },
     }
 }
 
@@ -58,6 +61,7 @@ fn send(rules: &RuleSet, port: u16, stream: &[u8], parts: &[(usize, usize)]) -> 
         let seq = ISN.wrapping_add(1 + a as u32);
         engine.process_packet(&packet(port, seq, TcpFlags::ACK, &stream[a..b], n + 1), &mut out);
     }
+    assert_eq!(count(&out, "BHV-TCP-OVERLAP"), 0, "nothing was resent differently: {parts:?}");
     out
 }
 
@@ -194,6 +198,45 @@ fn every_pipelined_request_is_inspected() {
         let out = send(&unlimited(), 80, stream, &parts);
         assert_eq!((count(&out, "NET-1016"), count(&out, "NET-1011")), (2, 1), "{how}");
     }
+}
+
+#[test]
+fn split_client_hellos_alert_once() {
+    let hello = tls::build_client_hello(Some("a.duckdns.org"), &[b"h2"], 0);
+    check_requests("NET-1071", &hello);
+    // After STARTTLS.
+    let stream = [b"STARTTLS\r\n".to_vec(), hello].concat();
+    for cut in 11..stream.len() {
+        let parts = [(0, 10), (10, cut), (cut, stream.len())];
+        assert_eq!(count(&send(&unlimited(), 25, &stream, &parts), "NET-1071"), 1, "cut at {cut}");
+    }
+}
+
+#[test]
+fn a_decoy_segment_is_reported() {
+    // The target drops the decoy (say its TTL is too low to arrive) and reads
+    // the segment resent in its place.
+    let run = |cfg: &DetectConfig| {
+        let mut engine = Engine::new(cfg, unlimited()).unwrap();
+        let mut out = Vec::new();
+        for (n, (seq, data)) in
+            [(1, "GET /.git/con"), (14, "tacts HTTP/1.1"), (14, "fig HTTP/1.1\r\n"), (14, "fig HTTP/1.1\r\n")]
+                .iter()
+                .enumerate()
+        {
+            engine.process_packet(&packet(80, *seq, TcpFlags::ACK, data.as_bytes(), n), &mut out);
+        }
+        out
+    };
+    let mut cfg = DetectConfig::default();
+    let out = run(&cfg);
+    assert_eq!(count(&out, "BHV-TCP-OVERLAP"), 1, "once per pair of hosts");
+    let a = out.iter().find(|a| a.rule_id == "BHV-TCP-OVERLAP").unwrap();
+    assert_eq!((a.src_ip, a.dst_port), (Some([203, 0, 113, 9].into()), Some(80)));
+    assert_eq!(a.details["first"], "tacts HTTP/1.1");
+    assert!(a.details["again"].as_str().unwrap().starts_with("fig HTTP/1.1"));
+    cfg.tcp_overlap.enabled = false;
+    assert_eq!(count(&run(&cfg), "BHV-TCP-OVERLAP"), 0);
 }
 
 #[test]

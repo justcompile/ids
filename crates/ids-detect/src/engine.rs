@@ -14,7 +14,6 @@ use ids_net::http;
 use ids_net::names::NameCache;
 use ids_net::quic::InitialAssembler;
 use ids_net::stream::StreamTable;
-use ids_net::tls::HelloAssembler;
 use ids_net::{AppLayer, FlowKey, FlowTable, Packet, Transport};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
@@ -130,7 +129,7 @@ pub struct Engine {
     intel: Option<IntelDetector>,
     stats: EngineSnapshot,
     talkers: HashMap<IpAddr, u64>,
-    tls: HelloAssembler,
+    overlap: Option<OverlapDetector>,
     quic: InitialAssembler,
     names: NameCache,
     last_expire: f64,
@@ -183,7 +182,7 @@ impl Engine {
             intel,
             stats,
             talkers: HashMap::new(),
-            tls: HelloAssembler::new(),
+            overlap: cfg.tcp_overlap.enabled.then(|| OverlapDetector::new(cfg.tcp_overlap.clone())),
             quic: InitialAssembler::new(),
             names: NameCache::new(),
             last_expire: 0.0,
@@ -210,10 +209,15 @@ impl Engine {
     }
 
     pub fn process_packet(&mut self, pkt: &Packet, out: &mut Vec<Alert>) {
+        let flow = self.flows.update(pkt);
+        if flow.is_new {
+            self.streams.remove(&FlowKey::of(pkt)); // the ports were reused
+        }
+        let found = self.streams.on_packet(pkt, flow.stream_start);
         // A ClientHello split over several TCP segments, or carried in
         // QUIC Initial packets, is analysed with the packet that completes it.
         let hello = match (pkt.transport, &pkt.app) {
-            (Transport::Tcp, AppLayer::None) => self.tls.on_packet(pkt),
+            (Transport::Tcp, AppLayer::None) => found.hello.clone(),
             (Transport::Udp, AppLayer::None) => self.quic.on_packet(pkt),
             _ => None,
         };
@@ -246,8 +250,6 @@ impl Engine {
         }
         *self.talkers.entry(pkt.src_ip).or_default() += pkt.wire_len as u64;
 
-        let flow = self.flows.update(pkt);
-
         // Signatures.
         let mut cx = PacketCtx::new(pkt);
         let mut matched = Vec::new();
@@ -261,10 +263,6 @@ impl Engine {
         }
 
         // Signatures split over several TCP segments.
-        if flow.is_new {
-            self.streams.remove(&FlowKey::of(pkt)); // the ports were reused
-        }
-        let found = self.streams.on_packet(pkt, flow.stream_start);
         for join in &found.joins {
             let mut cx = JoinCtx::new(join);
             for &i in &self.stream_rules {
@@ -313,6 +311,11 @@ impl Engine {
         }
 
         // Behaviour.
+        if let (Some(det), Some(conflict)) = (&mut self.overlap, &found.conflict) {
+            let before = out.len();
+            det.on_conflict(pkt, conflict, out);
+            settle(&self.suppress, &mut self.stats, OverlapDetector::NAME, before, out);
+        }
         for det in &mut self.net {
             let before = out.len();
             det.on_packet(pkt, &flow, out);
@@ -413,6 +416,9 @@ impl Engine {
         if let Some(intel) = &mut self.intel {
             intel.gc(now);
         }
+        if let Some(o) = &mut self.overlap {
+            o.gc(now);
+        }
         self.thresholds.gc(now);
     }
 
@@ -451,9 +457,9 @@ impl Engine {
             ("talkers", self.talkers.len()),
             ("thresholds", self.thresholds.len()),
             ("dns_names", self.names.len()),
-            ("tls_pending", self.tls.pending()),
             ("quic_pending", self.quic.tracked()),
         ]);
+        t.extend(self.overlap.iter().map(|o| (OverlapDetector::NAME, o.tracked())));
         t.extend(self.net.iter().map(|d| (d.name(), d.tracked())));
         t.extend(self.host.iter().map(|d| (d.name(), d.tracked())));
         t.extend(self.anomaly.iter().map(|a| ("anomaly", a.tracked())));
@@ -464,6 +470,9 @@ impl Engine {
     pub fn active_detectors(&self) -> Vec<&'static str> {
         let mut v: Vec<&'static str> =
             self.net.iter().map(|d| d.name()).chain(self.host.iter().map(|d| d.name())).collect();
+        if self.overlap.is_some() {
+            v.push(OverlapDetector::NAME);
+        }
         if self.anomaly.is_some() {
             v.push("anomaly");
         }
