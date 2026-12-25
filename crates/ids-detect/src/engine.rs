@@ -7,6 +7,7 @@ use crate::behavior::*;
 use crate::intel::{IntelDetector, IntelFeed, IntelSet};
 use crate::rules::{PacketCtx, RuleSet, ThresholdTracker};
 use crate::suppress::Suppressions;
+use crate::window::make_room;
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
 use ids_net::names::NameCache;
@@ -42,6 +43,8 @@ pub struct EngineSnapshot {
     pub rules_host: usize,
     pub anomaly_hosts: usize,
     pub top_talkers: Vec<Talker>,
+    /// Entries each table holds in memory; all are capped.
+    pub tracked: BTreeMap<&'static str, usize>,
     /// Timestamp of the most recent packet or event (RFC 3339).
     pub last_event: Option<String>,
 }
@@ -192,9 +195,10 @@ impl Engine {
         if pkt.tls().is_some() {
             self.stats.tls_hellos += 1;
         }
-        if self.talkers.len() < MAX_TALKERS || self.talkers.contains_key(&pkt.src_ip) {
-            *self.talkers.entry(pkt.src_ip).or_default() += pkt.wire_len as u64;
+        if !self.talkers.contains_key(&pkt.src_ip) {
+            make_room(&mut self.talkers, MAX_TALKERS, |bytes| *bytes as f64);
         }
+        *self.talkers.entry(pkt.src_ip).or_default() += pkt.wire_len as u64;
 
         let flow = self.flows.update(pkt);
 
@@ -245,7 +249,7 @@ impl Engine {
             settle(&self.suppress, &mut self.stats, "anomaly", before, out);
         }
 
-        if now - self.last_expire >= 1.0 {
+        if now - self.last_expire >= 1.0 || self.flows.overfull() {
             self.last_expire = now;
             self.flows.expire(now);
         }
@@ -343,6 +347,7 @@ impl Engine {
         s.flows_active = self.flows.len();
         s.anomaly_hosts = self.anomaly.as_ref().map_or(0, |a| a.baseline().hosts.len());
         s.intel_indicators = self.intel.as_ref().map_or(0, |i| i.set().len());
+        s.tracked = self.tracked();
         let mut talkers: Vec<Talker> = self.talkers.iter().map(|(ip, b)| Talker { ip: *ip, bytes: *b }).collect();
         talkers.sort_by_key(|t| std::cmp::Reverse(t.bytes));
         talkers.truncate(10);
@@ -351,6 +356,22 @@ impl Engine {
             s.last_event = Some(ids_core::util::rfc3339::format(ids_core::util::secs_to_ts(self.last_ts)));
         }
         s
+    }
+
+    fn tracked(&self) -> BTreeMap<&'static str, usize> {
+        let mut t = BTreeMap::from([
+            ("flows", self.flows.len()),
+            ("talkers", self.talkers.len()),
+            ("thresholds", self.thresholds.len()),
+            ("dns_names", self.names.len()),
+            ("tls_pending", self.tls.pending()),
+            ("quic_pending", self.quic.tracked()),
+        ]);
+        t.extend(self.net.iter().map(|d| (d.name(), d.tracked())));
+        t.extend(self.host.iter().map(|d| (d.name(), d.tracked())));
+        t.extend(self.anomaly.iter().map(|a| ("anomaly", a.tracked())));
+        t.extend(self.intel.iter().map(|i| ("intel", i.tracked())));
+        t
     }
 
     pub fn active_detectors(&self) -> Vec<&'static str> {

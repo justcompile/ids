@@ -6,7 +6,7 @@
 //! fresh name to defeat caching.
 
 use super::NetDetector;
-use crate::window::Cooldown;
+use crate::window::{make_room, worth, Cooldown, MAX_KEYS};
 use ids_core::config::DnsTunnelConfig;
 use ids_core::util::shannon_entropy;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
@@ -42,6 +42,7 @@ pub fn split_domain(name: &str) -> (&str, &str) {
 
 struct SubdomainSet {
     seen: HashMap<String, f64>,
+    last: f64,
 }
 
 pub struct DnsTunnelDetector {
@@ -126,7 +127,12 @@ impl NetDetector for DnsTunnelDetector {
             if sub.is_empty() {
                 continue;
             }
-            let set = self.per_domain.entry(key.clone()).or_insert_with(|| SubdomainSet { seen: HashMap::new() });
+            if !self.per_domain.contains_key(&key) {
+                make_room(&mut self.per_domain, MAX_KEYS, |s| worth(s.seen.len(), s.last));
+            }
+            let set =
+                self.per_domain.entry(key.clone()).or_insert_with(|| SubdomainSet { seen: HashMap::new(), last: now });
+            set.last = now;
             set.seen.insert(sub.to_string(), now);
             if set.seen.len() >= self.cfg.unique_subdomains {
                 set.seen.retain(|_, t| now - *t <= window);
@@ -160,6 +166,10 @@ impl NetDetector for DnsTunnelDetector {
                 }
             }
         }
+    }
+
+    fn tracked(&self) -> usize {
+        self.per_domain.len() + self.query_cd.len() + self.volume_cd.len()
     }
 
     fn gc(&mut self, now: f64) {

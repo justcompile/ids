@@ -11,7 +11,7 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [x] **Linux arm64 release builds** (S). `release.yml` builds `aarch64-unknown-linux-gnu` on the free `ubuntu-24.04-arm` runner now that the repository is public.
 - [x] **Fuzz the parsers** (M). `cargo-fuzz` targets in `fuzz/` for the capture reader, decoder, DNS, HTTP, TLS, QUIC, the ClientHello buffer and the whole engine; `make fuzz`, and a CI job (1 minute per target on PRs, 10 weekly).
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
-- [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets, the DNS name cache).
+- [x] **Soak test memory** (S). `make soak`: a day of traffic does not accumulate state (27 MB), and floods of spoofed addresses hit a cap on every engine table (about 340 MB, was unbounded). Full tables drop the entries with the least evidence first.
 - [x] **Replace `serde_yaml`** (S). Its `unsafe-libyaml` is unmaintained (RUSTSEC-2024-0449); rules now load with `yaml_serde`, the YAML organisation's maintained continuation.
 - [x] **Replace `chrono`** (M). Unmaintained (RUSTSEC-2026-0543); timestamps now use `jiff`, in the same alert JSON format as before.
 

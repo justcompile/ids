@@ -15,7 +15,7 @@ FUZZ_TRIPLE  ?= $(shell rustc +nightly -vV 2>/dev/null | sed -n 's/^host: //p')
 FUZZ_CARGO   := cargo +nightly fuzz
 
 .DEFAULT_GOAL := help
-.PHONY: help build release build-nopcap test test-e2e fmt fmt-check clippy lint check \
+.PHONY: help build release build-nopcap test test-e2e soak fmt fmt-check clippy lint check \
         rules-check fuzz fuzz-build fuzz-all fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
         uninstall clean
 
@@ -45,6 +45,9 @@ test: ## Run all tests (unit, end-to-end, CLI)
 
 test-e2e: ## Run only the detection end-to-end test
 	$(CARGO) test -p ids-detect --test end_to_end
+
+soak: ## Check memory stays bounded over a day of traffic and in floods
+	$(CARGO) test --release -p ids-detect --test soak -- --include-ignored --nocapture
 
 fmt: ## Format the code
 	$(CARGO) fmt --all

@@ -292,7 +292,14 @@ mod tests {
         });
         // Connect a dashboard-like event stream client and wait until it is subscribed.
         let client = tokio::task::spawn_blocking(move || {
-            let resp = ureq::get(&format!("http://{addr}/api/stream")).call().unwrap();
+            // The server may not be listening yet.
+            let url = format!("http://{addr}/api/stream");
+            let resp = (0..100)
+                .find_map(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    ureq::get(&url).call().ok()
+                })
+                .expect("server never came up");
             std::io::Read::read_to_end(&mut resp.into_body().into_reader(), &mut Vec::new()).ok();
         });
         for _ in 0..100 {

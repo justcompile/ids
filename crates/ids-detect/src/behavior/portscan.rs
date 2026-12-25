@@ -9,7 +9,7 @@
 //! scanner from a busy but legitimate client.
 
 use super::NetDetector;
-use crate::window::Cooldown;
+use crate::window::{make_room, worth, Cooldown, MAX_KEYS};
 use ids_core::config::PortScanConfig;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
 use ids_net::{FlowUpdate, Packet, Transport};
@@ -56,9 +56,18 @@ fn dec<K: std::hash::Hash + Eq>(m: &mut HashMap<K, usize>, k: &K) {
     }
 }
 
+/// Probes remembered per source. Alerts need a few dozen; past this a
+/// scanner is only repeating itself.
+const MAX_PROBES_PER_SOURCE: usize = 10_000;
+/// Probes remembered over all sources.
+const MAX_PROBES: usize = 500_000;
+
 pub struct PortScanDetector {
     cfg: PortScanConfig,
     sources: HashMap<IpAddr, SrcState>,
+    /// Probes over all sources, at the last cleanup plus those added since
+    /// (so never too low).
+    probes: usize,
     vertical_cd: Cooldown<(IpAddr, IpAddr)>,
     horizontal_cd: Cooldown<(IpAddr, u16)>,
 }
@@ -69,6 +78,7 @@ impl PortScanDetector {
         PortScanDetector {
             cfg,
             sources: HashMap::new(),
+            probes: 0,
             vertical_cd: Cooldown::new(cd),
             horizontal_cd: Cooldown::new(cd),
         }
@@ -111,12 +121,20 @@ impl NetDetector for PortScanDetector {
             return;
         }
         let window = self.cfg.window_secs as f64;
+        if self.probes >= MAX_PROBES {
+            return; // until the next cleanup
+        }
+        if !self.sources.contains_key(&pkt.src_ip) {
+            // Sources that probed more are more likely to be scanning.
+            make_room(&mut self.sources, MAX_KEYS, |s| worth(s.probes.len(), s.order.back().map_or(0.0, |(t, ..)| *t)));
+        }
         let st = self.sources.entry(pkt.src_ip).or_default();
         st.prune(now, window);
         let key = (pkt.dst_ip, pkt.dst_port, udp);
-        if st.probes.contains_key(&key) {
+        if st.probes.contains_key(&key) || st.probes.len() >= MAX_PROBES_PER_SOURCE {
             return;
         }
+        self.probes += 1;
         st.probes.insert(key, Probe { first: now, answered: false });
         st.order.push_back((now, pkt.dst_ip, pkt.dst_port, udp));
         let ports = {
@@ -207,12 +225,17 @@ impl NetDetector for PortScanDetector {
         }
     }
 
+    fn tracked(&self) -> usize {
+        self.sources.values().map(|s| s.probes.len()).sum::<usize>() + self.vertical_cd.len() + self.horizontal_cd.len()
+    }
+
     fn gc(&mut self, now: f64) {
         let window = self.cfg.window_secs as f64;
         self.sources.retain(|_, st| {
             st.prune(now, window);
             !st.probes.is_empty()
         });
+        self.probes = self.sources.values().map(|s| s.probes.len()).sum();
         self.vertical_cd.gc(now);
         self.horizontal_cd.gc(now);
     }

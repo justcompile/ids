@@ -2,7 +2,7 @@
 //! destination service, with a count of distinct (often spoofed) sources.
 
 use super::NetDetector;
-use crate::window::Cooldown;
+use crate::window::{make_room, worth, Cooldown, MAX_KEYS};
 use ids_core::config::SynFloodConfig;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
 use ids_net::{FlowUpdate, Packet};
@@ -55,6 +55,11 @@ impl NetDetector for SynFloodDetector {
             return;
         }
         let key = (pkt.dst_ip, pkt.dst_port);
+        if !self.targets.contains_key(&key) {
+            make_room(&mut self.targets, MAX_KEYS, |t| {
+                worth(t.total as usize, t.buckets.back().map_or(0.0, |(s, _)| *s as f64))
+            });
+        }
         let t = self.targets.entry(key).or_default();
         match t.buckets.back_mut() {
             Some((s, c)) if *s == sec => *c += 1,
@@ -103,6 +108,10 @@ impl NetDetector for SynFloodDetector {
                     .detail("window_secs", window),
             );
         }
+    }
+
+    fn tracked(&self) -> usize {
+        self.targets.len() + self.cooldown.len()
     }
 
     fn gc(&mut self, now: f64) {

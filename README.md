@@ -288,6 +288,8 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 
 The engine is single-threaded and uses packet timestamps rather than wall-clock time, so replaying a pcap behaves exactly like live traffic. The pcap reader runs at about 600k packets/s on a laptop. In live mode, capture runs on its own thread; if the engine falls behind, packets are dropped rather than stalling capture, and the dropped packets are counted and reported.
 
+Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow and per-name table has a cap, so a flood of spoofed addresses levels off at about 340 MB. A full table drops the entries with the least evidence first, so a flood does not push out a beacon that is building up. The engine statistics list what each table holds as `tracked`.
+
 ## Limitations
 
 - **Threat intel is plain text only.** STIX/TAXII feeds and CSV or JSON exports are not read; convert them to one indicator per line.
@@ -305,6 +307,7 @@ make check         # fmt check + clippy (with and without libpcap) + tests + rul
 make demo          # build, generate demo.pcap, analyse it
 make serve-demo    # dashboard with the demo replayed
 make sensor IFACE=en0   # live capture (sudo)
+make soak          # memory: a day of traffic, and floods
 ```
 
 Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev`.

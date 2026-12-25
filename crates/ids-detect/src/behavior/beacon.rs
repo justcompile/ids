@@ -3,7 +3,7 @@
 
 use super::NetDetector;
 use crate::rules::IpList;
-use crate::window::Cooldown;
+use crate::window::{make_room, worth, Cooldown, MAX_KEYS};
 use ids_core::config::BeaconConfig;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
 use ids_net::{FlowUpdate, Packet, Transport};
@@ -82,6 +82,11 @@ impl NetDetector for BeaconDetector {
         }
         let now = pkt.ts_secs();
         let key = (pkt.src_ip, pkt.dst_ip, pkt.dst_port, pkt.transport);
+        if !self.starts.contains_key(&key) {
+            // Beacons are slow, so a flood of one-off connections must not
+            // push out a history that is building up.
+            make_room(&mut self.starts, MAX_KEYS, |h| worth(h.len(), h.back().copied().unwrap_or(0.0)));
+        }
         let hist = self.starts.entry(key).or_default();
         // Collapse connection bursts (e.g. parallel connections) into one event.
         if hist.back().is_some_and(|&t| now - t < 1.0) {
@@ -136,6 +141,10 @@ impl NetDetector for BeaconDetector {
             .detail("mean_interval_secs", (mean * 10.0).round() / 10.0)
             .detail("cv", (cv * 1000.0).round() / 1000.0),
         );
+    }
+
+    fn tracked(&self) -> usize {
+        self.starts.len() + self.cooldown.len()
     }
 
     fn gc(&mut self, now: f64) {
