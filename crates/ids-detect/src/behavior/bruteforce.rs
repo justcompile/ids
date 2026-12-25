@@ -2,7 +2,7 @@
 //! authenticated service (SSH, RDP, SMB, databases...) in a short window.
 
 use super::NetDetector;
-use crate::window::{Cooldown, EventWindow};
+use crate::window::{make_room, worth, Cooldown, EventWindow, MAX_KEYS};
 use ids_core::config::BruteForceConfig;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
 use ids_net::{FlowUpdate, Packet};
@@ -62,6 +62,9 @@ impl NetDetector for BruteForceDetector {
         let now = pkt.ts_secs();
         let window = self.cfg.window_secs as f64;
         let key = (pkt.src_ip, pkt.dst_ip, pkt.dst_port);
+        if !self.attempts.contains_key(&key) {
+            make_room(&mut self.attempts, MAX_KEYS, |w| worth(w.count(), w.last().unwrap_or(0.0)));
+        }
         let n = self.attempts.entry(key).or_default().push(now, window);
         if n >= self.cfg.attempts && self.cooldown.ready(&key, now) {
             let svc = service_name(pkt.dst_port);
@@ -88,6 +91,10 @@ impl NetDetector for BruteForceDetector {
                 .detail("window_secs", self.cfg.window_secs),
             );
         }
+    }
+
+    fn tracked(&self) -> usize {
+        self.attempts.len() + self.cooldown.len()
     }
 
     fn gc(&mut self, now: f64) {

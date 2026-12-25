@@ -3,6 +3,7 @@
 //! * `type: threshold` – alert once per window, when the match count reaches `count`.
 //! * `type: limit` – alert on the first `count` matches per window, then stay quiet.
 
+use crate::window::{make_room, MAX_KEYS};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -80,11 +81,11 @@ impl ThresholdTracker {
             Track::ByDst => dst,
             Track::ByRule => None,
         };
-        let st = self.state.entry((rule_id.to_string(), key_ip)).or_insert(State {
-            start: now,
-            count: 0,
-            seconds: t.seconds,
-        });
+        let key = (rule_id.to_string(), key_ip);
+        if !self.state.contains_key(&key) {
+            make_room(&mut self.state, MAX_KEYS, |s| s.start);
+        }
+        let st = self.state.entry(key).or_insert(State { start: now, count: 0, seconds: t.seconds });
         if now - st.start > t.seconds {
             st.start = now;
             st.count = 0;

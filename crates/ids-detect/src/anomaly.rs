@@ -22,7 +22,7 @@
 //! (`ids pcap --learn`) and loaded by a live sensor.
 
 use crate::rules::IpList;
-use crate::window::Cooldown;
+use crate::window::{Cooldown, MAX_KEYS};
 use ids_core::config::AnomalyConfig;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
 use ids_net::{FlowUpdate, Packet};
@@ -241,11 +241,18 @@ impl AnomalyDetector {
         b.packets += 1;
         if flow.is_new && flow.to_server {
             b.flows += 1;
-            b.dsts.insert(pkt.dst_ip);
+            if b.dsts.len() < MAX_KEYS {
+                b.dsts.insert(pkt.dst_ip);
+            }
             if pkt.dst_port != 0 {
                 b.ports.insert(pkt.dst_port);
             }
         }
+    }
+
+    /// Hosts and peers held in memory, for monitoring.
+    pub fn tracked(&self) -> usize {
+        self.baseline.hosts.len() + self.buckets.values().map(|b| b.dsts.len()).sum::<usize>() + self.cooldown.len()
     }
 
     /// Closes the in-progress bucket (end of a capture).

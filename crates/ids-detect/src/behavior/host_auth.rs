@@ -2,7 +2,7 @@
 //! spraying, and the far more serious "success after many failures".
 
 use super::HostDetector;
-use crate::window::{Cooldown, EventWindow};
+use crate::window::{make_room, worth, Cooldown, EventWindow, MAX_KEYS};
 use ids_core::config::HostAuthConfig;
 use ids_core::{Alert, AlertSource, AuthOutcome, DetectionKind, HostEvent, Severity};
 use std::collections::{HashMap, HashSet};
@@ -48,6 +48,9 @@ impl HostDetector for HostAuthDetector {
         };
         match outcome {
             AuthOutcome::Failure => {
+                if !self.failures.contains_key(&key) {
+                    make_room(&mut self.failures, MAX_KEYS, |(w, _)| worth(w.count(), w.last().unwrap_or(0.0)));
+                }
                 let entry = self.failures.entry(key.clone()).or_default();
                 let n = entry.0.push(now, window);
                 if let Some(u) = user {
@@ -93,6 +96,10 @@ impl HostDetector for HostAuthDetector {
                 }
             }
         }
+    }
+
+    fn tracked(&self) -> usize {
+        self.failures.len() + self.cooldown.len()
     }
 
     fn gc(&mut self, now: f64) {

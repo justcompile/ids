@@ -74,6 +74,11 @@ impl FlowTable {
         self.flows.len()
     }
 
+    /// Well over capacity: [`expire`](Self::expire) should not wait.
+    pub fn overfull(&self) -> bool {
+        self.flows.len() > self.max_flows + self.max_flows / 10
+    }
+
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
     }

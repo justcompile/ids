@@ -607,6 +607,11 @@ impl IntelDetector {
     }
 
     /// Takes a new set from the refresher, and forgets old alerts.
+    /// Recent alerts remembered to avoid repeats, for monitoring.
+    pub fn tracked(&self) -> usize {
+        self.recent.len()
+    }
+
     pub fn gc(&mut self, now: f64) {
         if let Some(set) = self.feed.take() {
             self.set = set;

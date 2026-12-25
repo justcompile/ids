@@ -25,6 +25,10 @@ pub trait NetDetector: Send {
     fn on_packet(&mut self, pkt: &Packet, flow: &FlowUpdate, out: &mut Vec<Alert>);
     /// Periodic cleanup of expired state (called with packet time).
     fn gc(&mut self, _now: f64) {}
+    /// Entries held in memory, for monitoring.
+    fn tracked(&self) -> usize {
+        0
+    }
 }
 
 /// A detector fed every host event.
@@ -32,6 +36,10 @@ pub trait HostDetector: Send {
     fn name(&self) -> &'static str;
     fn on_event(&mut self, ev: &HostEvent, out: &mut Vec<Alert>);
     fn gc(&mut self, _now: f64) {}
+    /// Entries held in memory, for monitoring.
+    fn tracked(&self) -> usize {
+        0
+    }
 }
 
 #[cfg(test)]
