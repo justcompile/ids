@@ -33,7 +33,7 @@ etherparse = "0.16"
 pcap-file = "3.0"
 pcap = "2"
 sysinfo = "0.40"
-walkdir = "2"
+walkdir = "3"
 sha2 = "0.11"
 hex = "0.4"
 # Already built for rustls (ureq); used to read QUIC Initial packets.
