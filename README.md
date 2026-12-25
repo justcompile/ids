@@ -11,7 +11,7 @@ Three detection methods run over the same event stream:
 | Method | What it catches |
 |---|---|
 | **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP, DNS and TLS fields (server name and JA4 fingerprint, from TLS over TCP and from QUIC/HTTP/3), or host event fields. 47 rules ship in `rules/`. |
-| **Behaviour** | Port scans and host sweeps, SYN floods, brute force, DNS tunnelling, C2 beaconing, authentication failure bursts ("success after failures"), file integrity and persistence changes. |
+| **Behaviour** | Port scans and host sweeps, SYN floods, brute force, DNS tunnelling, C2 beaconing, conflicting TCP retransmissions (IDS evasion), authentication failure bursts ("success after failures"), file integrity and persistence changes. |
 | **Threat intel** | Lists of known-bad addresses, networks, domains and JA4 fingerprints, from files or HTTPS feeds, refreshed while running and matched against connections, DNS lookups, TLS server names and HTTP hosts. |
 | **Anomaly** | Per-host EWMA baselines of outbound bytes, packets, connections and fan-out; flags large z-score deviations. The baseline can be learned from a capture and saved. |
 
@@ -288,13 +288,13 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 
 The engine is single-threaded and uses packet timestamps rather than wall-clock time, so replaying a pcap behaves exactly like live traffic. `ids pcap` runs at about 1.1 million packets/s on an Apple M4 Pro laptop (see [Benchmarks](#benchmarks)). In live mode, capture runs on its own thread; if the engine falls behind, packets are dropped rather than stalling capture, and the dropped packets are counted and reported.
 
-Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow and per-name table has a cap, so a flood of spoofed addresses levels off at about 360 MB. A full table drops the entries with the least evidence first, so a flood does not push out a beacon that is building up. The engine statistics list what each table holds as `tracked`.
+Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow and per-name table has a cap, so a flood of spoofed addresses levels off at about 370 MB. A full table drops the entries with the least evidence first, so a flood does not push out a beacon that is building up. The engine statistics list what each table holds as `tracked`.
 
 ## Limitations
 
 - **Threat intel is plain text only.** STIX/TAXII feeds and CSV or JSON exports are not read; convert them to one indicator per line.
 - **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
-- **Streams are inspected in part.** `content` and `regex` rules find matches split over TCP segments, in any order, up to 512 bytes either side of a join. `http` rules see whole requests, including pipelined ones: headers up to 16 KB and the first 8 KB of a body, with chunks put together. Responses are not collected, compressed bodies are not unpacked, and HTTP/2 without TLS is not parsed.
+- **Streams are inspected in part.** `content` and `regex` rules find matches split over TCP segments, in any order, up to 512 bytes either side of a join. `http` rules see whole requests, including pipelined ones: headers up to 16 KB and the first 8 KB of a body, with chunks put together. Responses are not collected, compressed bodies are not unpacked, and HTTP/2 without TLS is not parsed. Where a segment resends bytes with different content, the first version is the one followed; `BHV-TCP-OVERLAP` reports it if the difference is in the last 512 bytes of the stream.
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
 - **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.

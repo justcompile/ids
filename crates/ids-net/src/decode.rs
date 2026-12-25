@@ -187,7 +187,7 @@ fn parse_app(pkt: &Packet) -> AppLayer {
             http::parse(&pkt.payload).map(AppLayer::Http).unwrap_or(AppLayer::None)
         }
         // Any port: TLS is often used away from 443. A ClientHello split over
-        // several segments is completed later by `tls::HelloAssembler`.
+        // several segments is completed later by `tls::HelloReader`.
         Transport::Tcp if tls::looks_like_handshake(&pkt.payload) => match tls::parse_client_hello(&pkt.payload) {
             tls::Parsed::Hello(h) => AppLayer::Tls(h),
             _ => AppLayer::None,

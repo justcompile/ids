@@ -59,6 +59,12 @@ window_secs = 5
 syn_per_sec = 200.0
 cooldown_secs = 120
 
+# The same bytes of a TCP stream sent twice with different content, which can
+# hide an attack from an IDS.
+[detect.tcp_overlap]
+enabled = true
+cooldown_secs = 300      # per pair of hosts
+
 # Many new connections from one source to an authenticated service.
 [detect.bruteforce]
 enabled = true

@@ -1,13 +1,13 @@
-//! A sequence of TCP segments on a few connections, fed to the ClientHello
-//! reassembly buffer. Each segment is: connection (1 byte), sequence-number
+//! A sequence of TCP segments on a few connections, fed to the stream
+//! table, which collects ClientHellos. Each segment is: connection (1 byte), sequence-number
 //! offset (2), seconds since the last segment (1), length (1), payload.
 #![no_main]
-use ids_net::tls::HelloAssembler;
+use ids_net::stream::{StreamTable, MAX_BYTES};
 use ids_net::{AppLayer, Packet, TcpFlags, Transport};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let mut asm = HelloAssembler::new();
+    let mut asm = StreamTable::new();
     let mut rest = data;
     let mut t = 0i64;
     while let [conn, s1, s2, dt, len, tail @ ..] = rest {
@@ -31,7 +31,7 @@ fuzz_target!(|data: &[u8]| {
             payload_missing: usize::from(conn >> 7) * 100,
             app: AppLayer::None,
         };
-        let _ = asm.on_packet(&pkt);
-        assert!(asm.pending() <= 4);
+        let _ = asm.on_packet(&pkt, None);
+        assert!(asm.len() <= 4 && asm.bytes() <= MAX_BYTES);
     }
 });

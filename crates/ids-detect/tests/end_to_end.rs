@@ -99,6 +99,7 @@ fn shell_tokens_inside_encrypted_data_raise_nothing() {
     let cfg = DetectConfig::default();
     let mut engine = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).unwrap();
     let mut out = Vec::new();
+    let mut tcp_seq = 1;
     for (i, token) in [&b"|id "[..], b"`sh+", b";nc\n", b"$(id\t"].into_iter().enumerate() {
         let noise: Vec<u8> = (0..700u32).map(|n| (n * 167 + 13) as u8 | 0x80).collect();
         let pkt = Packet {
@@ -109,13 +110,14 @@ fn shell_tokens_inside_encrypted_data_raise_nothing() {
             src_port: 443,
             dst_port: 50_000,
             tcp_flags: TcpFlags(TcpFlags::ACK),
-            tcp_seq: 1,
+            tcp_seq,
             ttl: 60,
             wire_len: 1458,
             payload: [&noise[..], token, &noise[..]].concat(),
             payload_missing: 0,
             app: AppLayer::None,
         };
+        tcp_seq += pkt.payload.len() as u32;
         engine.process_packet(&pkt, &mut out);
     }
     assert!(out.is_empty(), "false positives: {:#?}", out.iter().map(|a| a.summary()).collect::<Vec<_>>());

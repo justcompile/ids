@@ -1,6 +1,7 @@
 //! Puts TCP segments back in order and hands out the bytes around each
 //! *join* between two of them, so that a pattern split over several segments
-//! can be found (see [`Join`]). HTTP requests are collected whole.
+//! can be found (see [`Join`]). HTTP requests and TLS ClientHellos are
+//! collected whole.
 //!
 //! Only a short tail of each stream and the current request are kept. Segments
 //! that arrive early are held until the gap before them is filled; a gap that
@@ -14,7 +15,7 @@
 use crate::flow::FlowKey;
 use crate::http::{Request, RequestReader};
 use crate::packet::{Packet, TcpFlags};
-use crate::tls::looks_like_handshake;
+use crate::tls::{could_start, ClientHello, HelloReader};
 use std::collections::HashMap;
 
 /// Bytes kept on each side of a join.
@@ -53,6 +54,30 @@ pub struct Found {
     pub joins: Vec<Join>,
     /// HTTP requests that no single segment showed whole.
     pub requests: Vec<Request>,
+    /// A TLS ClientHello that no single segment showed whole.
+    pub hello: Option<ClientHello>,
+    pub conflict: Option<Conflict>,
+}
+
+/// Bytes that were sent again, but differently. No working sender does this;
+/// it is a way to show an IDS something other than what the target reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// What arrived first and what arrived later, from a little before the
+    /// first difference.
+    pub first: Vec<u8>,
+    pub again: Vec<u8>,
+}
+
+impl Conflict {
+    /// Compares two versions of the same bytes.
+    fn between(first: &[u8], again: &[u8]) -> Option<Conflict> {
+        const BEFORE: usize = 16;
+        const LENGTH: usize = 80;
+        let differs = first.iter().zip(again).position(|(a, b)| a != b)?;
+        let excerpt = |v: &[u8]| v[differs.saturating_sub(BEFORE)..].iter().take(LENGTH).copied().collect();
+        Some(Conflict { first: excerpt(first), again: excerpt(again) })
+    }
 }
 
 /// Follows the record headers of a TLS connection.
@@ -119,11 +144,12 @@ struct Direction {
     /// Set while everything sent has been TLS records.
     tls: Option<Records>,
     http: RequestReader,
+    hello: HelloReader,
 }
 
 impl Direction {
     fn cost(&self) -> usize {
-        self.tail.capacity() + self.held_cost + self.http.cost()
+        self.tail.capacity() + self.held_cost + self.http.cost() + self.hello.cost()
     }
 
     /// Takes a segment in any order. `skip` leaves out joins (encrypted).
@@ -146,7 +172,7 @@ impl Direction {
         if ahead(seq, next) <= 0 {
             self.append(seq, data, missing, skip, out);
         } else {
-            self.hold(Held { seq, data: data.to_vec(), missing }, next);
+            self.hold(Held { seq, data: data.to_vec(), missing }, next, out);
         }
         self.release(skip, out);
         while self.held_cost > MAX_HELD {
@@ -157,10 +183,11 @@ impl Direction {
     }
 
     /// Keeps an early segment, unless all of it is held already.
-    fn hold(&mut self, new: Held, next: u32) {
+    fn hold(&mut self, new: Held, next: u32, out: &mut Found) {
         let pos = self.held.partition_point(|h| ahead(h.seq, next) <= ahead(new.seq, next));
         let same = pos.checked_sub(1).map(|i| &self.held[i]).filter(|h| h.seq == new.seq);
-        if same.is_some_and(|h| h.data.len() >= new.data.len()) {
+        if let Some(h) = same.filter(|h| h.data.len() >= new.data.len()) {
+            out.conflict = out.conflict.take().or_else(|| Conflict::between(&h.data, &new.data));
             return;
         }
         self.held_cost += new.cost();
@@ -186,12 +213,19 @@ impl Direction {
     fn append(&mut self, seq: u32, data: &[u8], missing: usize, skip: bool, out: &mut Found) {
         let next = self.next.unwrap_or(seq);
         let old = next.wrapping_sub(seq) as usize;
+        if old > 0 && out.conflict.is_none() {
+            out.conflict = self.compare(old, data);
+        }
         if old >= data.len() + missing {
             return; // a retransmission
         }
         let new = data.get(old..).unwrap_or_default();
         self.next = Some(seq.wrapping_add((data.len() + missing) as u32));
         if !new.is_empty() {
+            if self.total == 0 && self.tls.is_none() && could_start(new) {
+                self.tls = Some(Records::default());
+            }
+            out.hello = self.hello.segment(new, old == 0).or(out.hello.take());
             if self.tls.as_mut().is_some_and(|t| !t.advance(new)) {
                 self.tls = None;
             }
@@ -208,6 +242,19 @@ impl Direction {
             let next = seq.wrapping_add((data.len() + missing) as u32);
             self.lose_place(next, out);
         }
+    }
+
+    /// Compares a segment that starts `old` bytes back with what was sent
+    /// before, as far as the tail still has it.
+    fn compare(&self, old: usize, data: &[u8]) -> Option<Conflict> {
+        if old == 1 && *data == [0] {
+            return None; // a keep-alive probe repeats the last byte as junk
+        }
+        let again = &data[..old.min(data.len())];
+        // Both end this far from the end of the stream.
+        let end = self.tail.len().checked_sub(old - again.len())?;
+        let n = again.len().min(end);
+        Conflict::between(&self.tail[end - n..end], &again[again.len() - n..])
     }
 
     fn join(&mut self, new: &[u8], out: &mut Vec<Join>) {
@@ -230,6 +277,7 @@ impl Direction {
     /// Continues at `seq`, past bytes we will never see.
     fn lose_place(&mut self, seq: u32, out: &mut Found) {
         self.http.lose_place(&mut out.requests);
+        self.hello.reset();
         self.next = Some(seq);
         self.tail.clear();
         self.total = 0;
@@ -310,6 +358,8 @@ impl StreamTable {
     pub fn on_packet(&mut self, pkt: &Packet, start: Option<u32>) -> &Found {
         self.found.joins.clear();
         self.found.requests.clear();
+        self.found.hello = None;
+        self.found.conflict = None;
         let done = pkt.tcp_flags.0 & (TcpFlags::FIN | TcpFlags::RST) != 0;
         if !pkt.is_tcp() || (pkt.payload.is_empty() && !done) {
             return &self.found;
@@ -332,9 +382,6 @@ impl StreamTable {
         let both_tls = s.dirs[1 - i].tls.is_some();
         let dir = &mut s.dirs[i];
         let before = dir.cost();
-        if dir.next.is_none() && looks_like_handshake(&pkt.payload) {
-            dir.tls = Some(Records::default());
-        }
         if !pkt.payload.is_empty() {
             dir.segment(seq, start, &pkt.payload, pkt.payload_missing, both_tls, &mut self.found);
         }
@@ -504,6 +551,60 @@ mod tests {
         // No longer TLS: inspected again.
         t.on_packet(&seg(1, at, b"plain "), None);
         assert_eq!(t.on_packet(&seg(1, at + 6, b"text"), None).joins[0].data, b"plain text");
+    }
+
+    #[test]
+    fn conflicting_bytes_are_noticed() {
+        let stream: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        let conflict = |sent: &[(usize, usize)], from: usize, again: &[u8]| {
+            let mut t = StreamTable::new();
+            for &(a, b) in sent {
+                assert_eq!(t.on_packet(&seg(1, a as u32, &stream[a..b]), Some(0)).conflict, None);
+            }
+            t.on_packet(&seg(1, from as u32, again), Some(0)).conflict.clone()
+        };
+        let sent = [(0, 700), (700, 1400), (1500, 1600)];
+        // The same bytes, cut anywhere: the last ones, old ones, or the gap.
+        for (a, b) in [(700, 1400), (0, 700), (1000, 1200), (1300, 1500), (1500, 1600), (1500, 1550), (0, 2000)] {
+            assert_eq!(conflict(&sent, a, &stream[a..b]), None, "{a}..{b}");
+        }
+        for (a, b) in [(1390, 1391), (888, 1400), (1300, 1500), (1500, 1600), (1500, 1550), (1200, 1650)] {
+            for at in [a.max(888), (b - 1).min(1399).max(a)] {
+                let mut other = stream[a..b].to_vec();
+                other[at - a] ^= 0xFF;
+                let c = conflict(&sent, a, &other).unwrap_or_else(|| panic!("{a}..{b} differs at {at}"));
+                assert_ne!(c.first, c.again);
+            }
+        }
+        assert_eq!(conflict(&sent, 1399, &[0]), None, "a keep-alive probe");
+        assert!(conflict(&sent, 1398, &[0]).is_some());
+        let c = conflict(&[(0, 40)], 0, &[&stream[..30], b"other text"].concat()).unwrap();
+        assert_eq!((&c.first[..], &c.again[..]), (&stream[14..40], &[&stream[14..30], b"other text"].concat()[..]));
+    }
+
+    #[test]
+    fn hellos_are_collected_in_any_order() {
+        let hello = crate::tls::build_client_hello(Some("a.example"), &[b"h2"], 1500);
+        let (a, b) = hello.split_at(1000);
+        for order in [[(0, a), (1000, b)], [(1000, b), (0, a)]] {
+            let mut t = StreamTable::new();
+            assert_eq!(t.on_packet(&seg(1, order[0].0, order[0].1), Some(0)).hello, None);
+            let h = t.on_packet(&seg(1, order[1].0, order[1].1), Some(0)).hello.clone();
+            assert_eq!(h.expect("complete").sni.as_deref(), Some("a.example"));
+            check(&t);
+        }
+    }
+
+    #[test]
+    fn a_hello_is_not_collected_across_a_gap() {
+        let hello = crate::tls::build_client_hello(Some("a.example"), &[b"h2"], 5000);
+        let mut t = StreamTable::new();
+        t.on_packet(&seg(1, 0, &hello[..4000]), None);
+        assert!(t.bytes() > STREAM_COST + 4000, "{} bytes", t.bytes());
+        // The capture lost 100 bytes; what follows would complete the length.
+        t.on_packet(&Packet { payload_missing: 100, ..seg(1, 4000, &hello[4000..4500]) }, None);
+        assert!(t.bytes() < STREAM_COST + 2000, "forgotten");
+        assert_eq!(t.on_packet(&seg(1, 4600, &hello[4500..]), None).hello, None);
     }
 
     #[test]
