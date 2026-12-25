@@ -568,11 +568,22 @@ impl NetRule {
     /// Whether the rule searches the payload itself, so that a match can be
     /// split over TCP segments.
     pub fn searches_stream(&self) -> bool {
-        (!self.contents.is_empty() || self.regex.is_some())
+        self.searches_payload()
             && self.proto.is_none_or(|p| p == Transport::Tcp)
             && self.http.is_none()
             && self.dns.is_none()
             && self.tls.is_none()
+    }
+
+    /// Whether the rule needs HTTP, so that it applies to requests collected
+    /// from several segments.
+    pub fn inspects_requests(&self) -> bool {
+        self.http.is_some()
+    }
+
+    /// Whether the rule also searches the raw payload.
+    pub fn searches_payload(&self) -> bool {
+        !self.contents.is_empty() || self.regex.is_some()
     }
 
     /// Whether a segment completes a match that began in earlier ones. `p` is

@@ -10,6 +10,7 @@ use crate::suppress::Suppressions;
 use crate::window::make_room;
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
+use ids_net::http;
 use ids_net::names::NameCache;
 use ids_net::quic::InitialAssembler;
 use ids_net::stream::StreamTable;
@@ -79,8 +80,9 @@ fn settle(suppress: &Suppressions, stats: &mut EngineSnapshot, detector: &str, b
     }
 }
 
-fn stream_rules(rules: &RuleSet) -> Vec<usize> {
-    (0..rules.net.len()).filter(|&i| rules.net[i].searches_stream()).collect()
+/// The indices of the network rules that `f` holds for.
+fn select(rules: &RuleSet, f: impl Fn(&NetRule) -> bool) -> Vec<usize> {
+    (0..rules.net.len()).filter(|&i| f(&rules.net[i])).collect()
 }
 
 /// Raises the alert for a network rule that matched, unless it is suppressed
@@ -116,6 +118,8 @@ pub struct Engine {
     rules: RuleSet,
     /// Which network rules are also checked across TCP segments.
     stream_rules: Vec<usize>,
+    /// Which network rules apply to HTTP requests.
+    request_rules: Vec<usize>,
     suppress: Suppressions,
     thresholds: ThresholdTracker,
     flows: FlowTable,
@@ -166,7 +170,8 @@ impl Engine {
         let stats =
             EngineSnapshot { rules_network: rules.net.len(), rules_host: rules.host.len(), ..Default::default() };
         Ok(Engine {
-            stream_rules: stream_rules(&rules),
+            stream_rules: select(&rules, NetRule::searches_stream),
+            request_rules: select(&rules, NetRule::inspects_requests),
             rules,
             suppress,
             thresholds: ThresholdTracker::default(),
@@ -192,7 +197,8 @@ impl Engine {
     pub fn replace_rules(&mut self, rules: RuleSet) {
         self.stats.rules_network = rules.net.len();
         self.stats.rules_host = rules.host.len();
-        self.stream_rules = stream_rules(&rules);
+        self.stream_rules = select(&rules, NetRule::searches_stream);
+        self.request_rules = select(&rules, NetRule::inspects_requests);
         let old = std::mem::replace(&mut self.rules, rules);
         let (old, new) = (old.thresholds(), self.rules.thresholds());
         self.thresholds.retain_rules(|id| new.get(id).is_some_and(|t| old.get(id) == Some(t)));
@@ -258,7 +264,8 @@ impl Engine {
         if flow.is_new {
             self.streams.remove(&FlowKey::of(pkt)); // the ports were reused
         }
-        for join in self.streams.on_packet(pkt, flow.stream_start) {
+        let found = self.streams.on_packet(pkt, flow.stream_start);
+        for join in &found.joins {
             let mut cx = JoinCtx::new(join);
             for &i in &self.stream_rules {
                 let rule = &self.rules.net[i];
@@ -268,6 +275,40 @@ impl Engine {
                 }
                 let raise = || rule.join_alert(pkt, join);
                 signature(rule, pkt, &self.suppress, &mut self.thresholds, &mut self.stats, raise, out);
+            }
+        }
+
+        // HTTP requests that no single segment showed whole.
+        for request in &found.requests {
+            // The request, or its first bytes, as if one packet held it.
+            let as_packet = |data: &[u8]| {
+                let app = AppLayer::Http(http::parse(data)?);
+                Some(Packet { payload: data.to_vec(), payload_missing: 0, app, ..pkt.clone() })
+            };
+            let Some(whole) = as_packet(&request.data) else { continue };
+            let [a, b] = request.seen.map(|n| &request.data[..n]);
+            let seen: Vec<Packet> = [a, b, &request.raw].into_iter().filter_map(as_packet).collect();
+            if seen.is_empty() {
+                self.stats.http_requests += 1;
+            }
+            let mut cx = PacketCtx::new(&whole);
+            for &i in &self.request_rules {
+                let rule = &self.rules.net[i];
+                // One alert per request. This segment's own match may have been
+                // for this request if it searched the payload, or was resent.
+                if !rule.matches(&mut cx)
+                    || seen.iter().any(|p| rule.matches(&mut PacketCtx::new(p)))
+                    || ((request.resent || rule.searches_payload()) && matched.contains(&i))
+                {
+                    continue;
+                }
+                let raise = || rule.alert(&whole).detail("reassembled", true);
+                signature(rule, pkt, &self.suppress, &mut self.thresholds, &mut self.stats, raise, out);
+            }
+            if let Some(intel) = &mut self.intel {
+                let before = out.len();
+                intel.on_packet(&whole, &flow, out);
+                settle(&self.suppress, &mut self.stats, "intel", before, out);
             }
         }
 

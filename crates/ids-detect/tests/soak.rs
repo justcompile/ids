@@ -98,10 +98,11 @@ fn spoofed_flood_is_bounded_and_hides_nothing() {
 
 #[test]
 fn half_finished_streams_are_bounded() {
-    // Each new source sends a little data, and a segment with a gap before it.
+    // Each new source sends part of a request, and a segment after a gap.
+    let part = [b"GET /".to_vec(), vec![b'x'; 700]].concat();
     flood(&mut engine(), 0.0, |i, t| {
         let base = syn(scattered(i / 2), [10, 0, 0, 10].into(), 80, t);
-        Packet { tcp_flags: TcpFlags(TcpFlags::ACK), tcp_seq: i % 2 * 2_000, payload: vec![b'x'; 700], ..base }
+        Packet { tcp_flags: TcpFlags(TcpFlags::ACK), tcp_seq: i % 2 * 2_000, payload: part.clone(), ..base }
     });
 }
 

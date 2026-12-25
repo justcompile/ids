@@ -288,13 +288,13 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 
 The engine is single-threaded and uses packet timestamps rather than wall-clock time, so replaying a pcap behaves exactly like live traffic. `ids pcap` runs at about 1.1 million packets/s on an Apple M4 Pro laptop (see [Benchmarks](#benchmarks)). In live mode, capture runs on its own thread; if the engine falls behind, packets are dropped rather than stalling capture, and the dropped packets are counted and reported.
 
-Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow and per-name table has a cap, so a flood of spoofed addresses levels off at about 340 MB. A full table drops the entries with the least evidence first, so a flood does not push out a beacon that is building up. The engine statistics list what each table holds as `tracked`.
+Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow and per-name table has a cap, so a flood of spoofed addresses levels off at about 360 MB. A full table drops the entries with the least evidence first, so a flood does not push out a beacon that is building up. The engine statistics list what each table holds as `tracked`.
 
 ## Limitations
 
 - **Threat intel is plain text only.** STIX/TAXII feeds and CSV or JSON exports are not read; convert them to one indicator per line.
 - **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
-- **HTTP requests are read from one segment.** `content` and `regex` rules also find matches split over TCP segments, in any order, up to 512 bytes either side of a join. `http` rules do not yet: a request split over segments can be missed.
+- **Streams are inspected in part.** `content` and `regex` rules find matches split over TCP segments, in any order, up to 512 bytes either side of a join. `http` rules see whole requests, including pipelined ones: headers up to 16 KB and the first 8 KB of a body, with chunks put together. Responses are not collected, compressed bodies are not unpacked, and HTTP/2 without TLS is not parsed.
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
 - **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
@@ -341,7 +341,7 @@ Every rule is tried on every packet, so cost grows with the number of rules. Une
 
 ### Fuzzing
 
-Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), `stream` (TCP segments in any order), `quic` (Initial packets, raw and properly encrypted), `engine` (frames and log lines through every detector with the shipped rules), and `intel` (threat-intel lists, which come from downloads). Seeds from the synthetic capture are in `fuzz/seeds/`.
+Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http` (also cut into segments), `tls`, `tls_assembler` (ClientHellos split over segments), `stream` (TCP segments in any order), `quic` (Initial packets, raw and properly encrypted), `engine` (frames and log lines through every detector with the shipped rules), and `intel` (threat-intel lists, which come from downloads). Seeds from the synthetic capture are in `fuzz/seeds/`.
 
 ```sh
 rustup toolchain install nightly && cargo install cargo-fuzz
