@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-chrono = "0.4"
+jiff = { version = "1", default-features = false, features = ["std"] }
 ids-core = { path = "../crates/ids-core" }
 ids-net = { path = "../crates/ids-net" }
 ids-detect = { path = "../crates/ids-detect" }

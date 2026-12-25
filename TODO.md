@@ -13,7 +13,7 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - [ ] **Benchmarks** (S). Criterion benches for rule matching and the engine so performance regressions show up; record packets/s with 40 vs 400 rules.
 - [ ] **Soak test memory** (S). Replay a large capture (or `synth --minutes 1440`) and confirm every per-key map stays bounded (talkers, flows, beacon history, DNS sets, the DNS name cache).
 - [x] **Replace `serde_yaml`** (S). Its `unsafe-libyaml` is unmaintained (RUSTSEC-2024-0449); rules now load with `yaml_serde`, the YAML organisation's maintained continuation.
-- [ ] **Replace `chrono`** (M). Unmaintained (RUSTSEC-2026-0543); used in every crate and four fuzz targets. The timestamp format in alert JSON must not change, so existing alert logs still load and older sensors can still forward.
+- [x] **Replace `chrono`** (M). Unmaintained (RUSTSEC-2026-0543); timestamps now use `jiff`, in the same alert JSON format as before.
 
 ## 2. Detection coverage
 

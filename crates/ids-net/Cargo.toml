@@ -15,7 +15,7 @@ ids-core.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 etherparse.workspace = true
 pcap-file.workspace = true
 pcap = { workspace = true, optional = true }

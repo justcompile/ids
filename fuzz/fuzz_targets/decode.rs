@@ -14,7 +14,7 @@ fuzz_target!(|data: &[u8]| {
         _ => LinkType::LinuxSll2,
     };
     let wire_len = frame.len() + usize::from(*cut) * 16;
-    if let Some(p) = ids_net::decode(link, chrono::DateTime::UNIX_EPOCH, frame, wire_len) {
+    if let Some(p) = ids_net::decode(link, jiff::Timestamp::UNIX_EPOCH, frame, wire_len) {
         assert!(p.payload.len() <= frame.len());
         let _ = (p.payload_len(), p.ports(), format!("{p:?}"));
     }

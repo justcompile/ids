@@ -348,7 +348,7 @@ impl Engine {
         talkers.truncate(10);
         s.top_talkers = talkers;
         if self.last_ts > 0.0 {
-            s.last_event = Some(ids_core::util::secs_to_ts(self.last_ts).to_rfc3339());
+            s.last_event = Some(ids_core::util::rfc3339::format(ids_core::util::secs_to_ts(self.last_ts)));
         }
         s
     }

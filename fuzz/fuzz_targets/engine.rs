@@ -34,7 +34,7 @@ fuzz_target!(|data: &[u8]| {
         let (body, next) = tail.split_at(n);
         rest = next;
         t += i64::from(*dt);
-        let ts = chrono::DateTime::from_timestamp(t, 0).unwrap();
+        let ts = jiff::Timestamp::from_second(t).unwrap();
         let link = match kind % 6 {
             0 => LinkType::Ethernet,
             1 => LinkType::RawIp,

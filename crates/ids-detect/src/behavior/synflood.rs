@@ -44,7 +44,7 @@ impl NetDetector for SynFloodDetector {
             return;
         }
         let window = self.cfg.window_secs.max(1) as i64;
-        let sec = pkt.ts.timestamp();
+        let sec = pkt.ts.as_second();
         if pkt.tcp_flags.is_synack() {
             if let Some(t) = self.targets.get_mut(&(pkt.src_ip, pkt.src_port)) {
                 t.synacks += 1;

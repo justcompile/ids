@@ -1,6 +1,7 @@
-use chrono::{DateTime, Duration, Utc};
 use ids_core::sink::AlertSink;
+use ids_core::util::rfc3339;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -14,7 +15,8 @@ use tokio::sync::{broadcast, watch};
 pub struct SensorInfo {
     pub name: String,
     pub role: String,
-    pub last_seen: DateTime<Utc>,
+    #[serde(with = "ids_core::util::rfc3339")]
+    pub last_seen: Timestamp,
     pub alerts: u64,
     /// Runs inside this server process.
     pub local: bool,
@@ -76,7 +78,7 @@ pub struct ServerState {
     received: Mutex<u64>,
     pub token: Option<String>,
     started: Instant,
-    pub started_at: DateTime<Utc>,
+    pub started_at: Timestamp,
     /// Flips to true when the server begins shutting down; ends live streams.
     shutdown: watch::Sender<bool>,
     /// Unset when this process only collects.
@@ -97,7 +99,7 @@ impl ServerState {
             received: Mutex::new(0),
             token: token.filter(|t| !t.is_empty()),
             started: Instant::now(),
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             shutdown: watch::Sender::new(false),
             reload: OnceLock::new(),
         })
@@ -161,12 +163,12 @@ impl ServerState {
         let info = s.entry(name.to_string()).or_insert_with(|| SensorInfo {
             name: name.to_string(),
             role: role.to_string(),
-            last_seen: Utc::now(),
+            last_seen: Timestamp::now(),
             alerts: 0,
             local,
             stats: None,
         });
-        info.last_seen = Utc::now();
+        info.last_seen = Timestamp::now();
         info.role = role.to_string();
         info.local = local;
         if stats.is_some() {
@@ -238,14 +240,14 @@ impl ServerState {
 
     pub fn stats(&self, filter: &AlertFilter) -> serde_json::Value {
         let q = self.alerts.read().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut by_severity: BTreeMap<&str, u64> = Severity::ALL.iter().map(|s| (s.as_str(), 0)).collect();
         let mut by_kind: BTreeMap<&str, u64> = BTreeMap::new();
         let mut by_source: BTreeMap<&str, u64> = BTreeMap::new();
         let mut rules: HashMap<&str, (u64, &str, Severity)> = HashMap::new();
         let mut srcs: HashMap<IpAddr, u64> = HashMap::new();
         let mut matched = 0u64;
-        let mut latest: Option<DateTime<Utc>> = None;
+        let mut latest: Option<Timestamp> = None;
         for a in q.iter().filter(|a| filter.matches(a)) {
             matched += 1;
             *by_severity.entry(a.severity.as_str()).or_default() += 1;
@@ -273,19 +275,23 @@ impl ServerState {
 
         // Timeline: 60 one-minute buckets ending now, or ending at the newest
         // alert when everything is older than an hour (e.g. a replayed capture).
-        let bucket = Duration::minutes(1);
         let end = match latest {
-            Some(l) if now - l > Duration::hours(1) => l,
+            Some(l) if now.duration_since(l) > SignedDuration::from_hours(1) => l,
             _ => now,
         };
-        let end = end + bucket
-            - Duration::seconds(end.timestamp() % 60)
-            - Duration::nanoseconds(end.timestamp_subsec_nanos() as i64);
-        let start = end - bucket * 60;
+        // In whole seconds; alerts are forwarded with any timestamp, so stay
+        // within what a Timestamp can hold.
+        let end = (end.as_second().div_euclid(60) + 1) * 60;
+        let start = end - 60 * 60;
+        let time = |secs: i64| {
+            let secs = secs.clamp(Timestamp::MIN.as_second(), Timestamp::MAX.as_second());
+            rfc3339::format(Timestamp::from_second(secs).unwrap_or_default())
+        };
         let mut buckets = vec![[0u64; 5]; 60];
         for a in q.iter().filter(|a| filter.matches(a)) {
-            if a.timestamp >= start && a.timestamp < end {
-                let i = ((a.timestamp - start).num_seconds() / 60) as usize;
+            let t = a.timestamp.as_second();
+            if (start..end).contains(&t) {
+                let i = ((t - start) / 60) as usize;
                 buckets[i.min(59)][a.severity as usize] += 1;
             }
         }
@@ -293,7 +299,7 @@ impl ServerState {
             .iter()
             .enumerate()
             .map(|(i, b)| {
-                let mut o = serde_json::json!({ "t": (start + bucket * i as i32).to_rfc3339() });
+                let mut o = serde_json::json!({ "t": time(start + 60 * i as i64) });
                 for s in Severity::ALL {
                     o[s.as_str()] = b[s as usize].into();
                 }
@@ -302,12 +308,13 @@ impl ServerState {
             .collect();
 
         let sensors = self.sensors();
-        let online = sensors.iter().filter(|s| (now - s.last_seen).num_seconds() <= SENSOR_TIMEOUT_SECS).count();
+        let online =
+            sensors.iter().filter(|s| now.duration_since(s.last_seen).as_secs() <= SENSOR_TIMEOUT_SECS).count();
         let sum = |k: &str| -> u64 { sensors.iter().filter_map(|s| s.stats.as_ref()?.get(k)?.as_u64()).sum() };
         serde_json::json!({
             "uptime_secs": self.uptime_secs(),
-            "started_at": self.started_at,
-            "now": now,
+            "started_at": rfc3339::format(self.started_at),
+            "now": rfc3339::format(now),
             "total_received": self.total_received(),
             "stored": q.len(),
             "matched": matched,
@@ -316,7 +323,7 @@ impl ServerState {
             "by_source": by_source,
             "top_rules": top_rules,
             "top_sources": top_sources,
-            "timeline": { "start": start, "end": end, "bucket_secs": 60, "buckets": timeline },
+            "timeline": { "start": time(start), "end": time(end), "bucket_secs": 60, "buckets": timeline },
             "sensors": sensors,
             "sensors_online": online,
             "totals": {
@@ -400,12 +407,21 @@ mod tests {
     #[test]
     fn timeline_anchors_to_old_alerts() {
         let st = ServerState::new(100, None);
-        let old = Utc::now() - Duration::days(30);
+        let old = Timestamp::now() - SignedDuration::from_hours(30 * 24);
         st.record(alert(Severity::Medium, "1.1.1.1", "R").at(old));
         let s = st.stats(&AlertFilter::default());
         let total: u64 =
             s["timeline"]["buckets"].as_array().unwrap().iter().map(|b| b["medium"].as_u64().unwrap()).sum();
         assert_eq!(total, 1);
+    }
+
+    #[test]
+    fn stats_survive_extreme_timestamps() {
+        for ts in [Timestamp::MIN, Timestamp::MAX] {
+            let st = ServerState::new(10, None);
+            st.record(alert(Severity::Low, "1.1.1.1", "R").at(ts));
+            assert_eq!(st.stats(&AlertFilter::default())["matched"], 1);
+        }
     }
 
     #[test]

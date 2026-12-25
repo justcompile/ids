@@ -1,8 +1,8 @@
 //! Log sources and authentication line parsing.
 
-use chrono::Utc;
 use crossbeam_channel::Sender;
 use ids_core::{AuthOutcome, HostEvent};
+use jiff::Timestamp;
 use regex::Regex;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -78,7 +78,7 @@ pub fn parse_auth(line: &str) -> Option<AuthInfo> {
 /// Turns one log line into events: always a `LogLine`, plus an `Auth` event
 /// when the line is an authentication result.
 pub fn line_events(source: &str, line: &str) -> Vec<HostEvent> {
-    let ts = Utc::now();
+    let ts = Timestamp::now();
     let mut v = vec![HostEvent::LogLine { ts, source: source.to_string(), line: line.to_string() }];
     if let Some(a) = parse_auth(line) {
         v.push(HostEvent::Auth {

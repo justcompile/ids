@@ -217,7 +217,7 @@ impl AnomalyDetector {
 
     pub fn on_packet(&mut self, pkt: &Packet, flow: &FlowUpdate, out: &mut Vec<Alert>) {
         let bucket_secs = self.cfg.bucket_secs.max(1) as i64;
-        let idx = pkt.ts.timestamp().div_euclid(bucket_secs);
+        let idx = pkt.ts.as_second().div_euclid(bucket_secs);
         match self.current {
             None => self.current = Some(idx),
             Some(cur) if idx > cur => {
@@ -257,7 +257,7 @@ impl AnomalyDetector {
 
     fn close_bucket(&mut self, idx: i64, out: &mut Vec<Alert>) {
         let bucket_secs = self.cfg.bucket_secs.max(1) as i64;
-        let end_ts = chrono::DateTime::from_timestamp((idx + 1) * bucket_secs, 0).unwrap_or_else(chrono::Utc::now);
+        let end_ts = jiff::Timestamp::from_second((idx + 1) * bucket_secs).unwrap_or_else(|_| jiff::Timestamp::now());
         let now = (idx + 1) as f64 * bucket_secs as f64;
         let alpha = self.cfg.alpha.clamp(0.001, 1.0);
         // Every known host gets a sample (zero if idle), so quiet periods are learned too.

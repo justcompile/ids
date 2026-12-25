@@ -1,7 +1,7 @@
 use super::*;
-use chrono::Utc;
 use ids_core::{AuthOutcome, HostEvent};
 use ids_net::{AppLayer, Packet, TcpFlags, Transport};
+use jiff::Timestamp;
 
 fn vars() -> BTreeMap<String, String> {
     ids_core::config::DetectConfig::default().vars
@@ -20,7 +20,7 @@ fn rule_err(yaml: &str) -> String {
 
 fn tcp(src: &str, sp: u16, dst: &str, dp: u16, flags: u8, payload: &[u8]) -> Packet {
     let mut p = Packet {
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         src_ip: src.parse().unwrap(),
         dst_ip: dst.parse().unwrap(),
         transport: Transport::Tcp,
@@ -186,7 +186,7 @@ fn host_rules() {
 "#,
     );
     let ev = |user: &str| HostEvent::ProcessStart {
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         pid: 1,
         ppid: None,
         name: "bash".into(),
@@ -197,7 +197,7 @@ fn host_rules() {
     assert!(set.host[0].matches(&ev("alice")));
     assert!(!set.host[0].matches(&ev("backup")));
     let auth = HostEvent::Auth {
-        ts: Utc::now(),
+        ts: Timestamp::now(),
         service: "sshd".into(),
         outcome: AuthOutcome::Success,
         user: Some("root".into()),

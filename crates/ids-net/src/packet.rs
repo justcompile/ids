@@ -1,7 +1,7 @@
 use crate::dns::DnsMessage;
 use crate::http::HttpRequest;
 use crate::tls::ClientHello;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -99,7 +99,7 @@ pub enum AppLayer {
 /// A decoded IP packet with everything the detectors need.
 #[derive(Debug, Clone)]
 pub struct Packet {
-    pub ts: DateTime<Utc>,
+    pub ts: Timestamp,
     pub src_ip: IpAddr,
     pub dst_ip: IpAddr,
     pub transport: Transport,

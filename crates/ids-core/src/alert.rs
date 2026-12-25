@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::IpAddr;
@@ -95,7 +95,8 @@ impl DetectionKind {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Alert {
     pub id: String,
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::util::rfc3339")]
+    pub timestamp: Timestamp,
     #[serde(default = "default_event_type")]
     pub event_type: String,
     /// Name of the sensor/agent that produced the alert (filled by the dispatcher).
@@ -141,7 +142,7 @@ impl Alert {
     ) -> Self {
         Alert {
             id: uuid::Uuid::new_v4().to_string(),
-            timestamp: Utc::now(),
+            timestamp: Timestamp::now(),
             event_type: default_event_type(),
             sensor: String::new(),
             source,
@@ -161,7 +162,7 @@ impl Alert {
         }
     }
 
-    pub fn at(mut self, ts: DateTime<Utc>) -> Self {
+    pub fn at(mut self, ts: Timestamp) -> Self {
         self.timestamp = ts;
         self
     }
@@ -266,6 +267,10 @@ mod tests {
         assert!(json.contains("\"severity\":\"high\""));
         let back: Alert = serde_json::from_str(&json).unwrap();
         assert_eq!(a, back);
+        // As written by other tools, with an offset.
+        let offset = json.replace(&crate::util::rfc3339::format(a.timestamp), "2026-12-18T00:26:21.5+01:00");
+        let back: Alert = serde_json::from_str(&offset).unwrap();
+        assert_eq!(crate::util::rfc3339::format(back.timestamp), "2026-12-17T23:26:21.500Z");
         assert!(a.summary().contains("10.0.0.1:1234 -> 10.0.0.2:80"));
     }
 }

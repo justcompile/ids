@@ -31,7 +31,7 @@ fuzz_target!(|data: &[u8]| {
         let init = quic::open_client_initials(&datagram, None).expect("our own packet decrypts");
         assert_eq!(init.version, version);
         let pkt = Packet {
-            ts: chrono::DateTime::from_timestamp(1_700_000_000 + t, 0).unwrap(),
+            ts: jiff::Timestamp::from_second(1_700_000_000 + t).unwrap(),
             src_ip: [10, 0, 0, conn].into(),
             dst_ip: [203, 0, 113, 5].into(),
             transport: Transport::Udp,
