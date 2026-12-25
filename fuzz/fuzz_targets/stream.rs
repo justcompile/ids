@@ -35,7 +35,7 @@ fuzz_target!(|data: &[u8]| {
             app: AppLayer::None,
         };
         let start = (conn & 16 == 0).then_some(u32::MAX - 20_000);
-        for j in streams.on_packet(&pkt, start) {
+        for j in &streams.on_packet(&pkt, start).joins {
             assert!(j.from < j.at && j.at < j.data.len(), "both sides have data");
             assert!(j.at - j.from <= JOIN_BYTES && j.data.len() - j.at <= JOIN_BYTES);
             assert!(j.before >= j.at - j.from && j.added >= j.data.len() - j.at);

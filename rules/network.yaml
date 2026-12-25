@@ -20,6 +20,8 @@
 #              content and regex also match across TCP segments, up to 512 bytes
 #              either side of a join; sizes and ^ then refer to the stream so far
 #   http:      { method, uri, host, user_agent, header }   (regexes, method exact)
+#              requests are put together from their segments; content and regex
+#              then search the headers and the first 8 KB of the body
 #   dns:       { query: regex, qtype: TXT | [ANY, AXFR] }
 #   tls:       { sni, ja4, alpn }   (regexes over the ClientHello: TLS on any TCP port,
 #              QUIC on any UDP port; ja4 '^q' = QUIC; ech: true|false;

@@ -1,8 +1,8 @@
 //! Puts TCP segments back in order and hands out the bytes around each
 //! *join* between two of them, so that a pattern split over several segments
-//! can be found (see [`Join`]).
+//! can be found (see [`Join`]). HTTP requests are collected whole.
 //!
-//! Only a short tail of each stream is kept, not the stream itself. Segments
+//! Only a short tail of each stream and the current request are kept. Segments
 //! that arrive early are held until the gap before them is filled; a gap that
 //! never fills (the capture lost a packet) is skipped once too much is held.
 //! Where segments overlap, the bytes that arrived first count.
@@ -12,6 +12,7 @@
 //! that, all streams together have a memory limit.
 
 use crate::flow::FlowKey;
+use crate::http::{Request, RequestReader};
 use crate::packet::{Packet, TcpFlags};
 use crate::tls::looks_like_handshake;
 use std::collections::HashMap;
@@ -42,6 +43,16 @@ pub struct Join {
     /// Full length of the stream before the segment, and of the segment.
     pub before: usize,
     pub added: usize,
+}
+
+/// What a packet completes.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// None for the first segment, one for the next in order, several when a
+    /// gap is filled.
+    pub joins: Vec<Join>,
+    /// HTTP requests that no single segment showed whole.
+    pub requests: Vec<Request>,
 }
 
 /// Follows the record headers of a TLS connection.
@@ -107,19 +118,20 @@ struct Direction {
     held_cost: usize,
     /// Set while everything sent has been TLS records.
     tls: Option<Records>,
+    http: RequestReader,
 }
 
 impl Direction {
     fn cost(&self) -> usize {
-        self.tail.capacity() + self.held_cost
+        self.tail.capacity() + self.held_cost + self.http.cost()
     }
 
     /// Takes a segment in any order. `skip` leaves out joins (encrypted).
-    fn segment(&mut self, seq: u32, start: Option<u32>, data: &[u8], missing: usize, skip: bool, out: &mut Vec<Join>) {
+    fn segment(&mut self, seq: u32, start: Option<u32>, data: &[u8], missing: usize, skip: bool, out: &mut Found) {
         let next = match self.next {
             Some(n) if ahead(seq, n) >= RESYNC => n,
             Some(_) => {
-                self.restart(seq);
+                self.restart(seq, out);
                 seq
             }
             // The first data we see may not be the first that was sent.
@@ -139,7 +151,7 @@ impl Direction {
         self.release(skip, out);
         while self.held_cost > MAX_HELD {
             let first = self.held[0].seq;
-            self.lose_place(first);
+            self.lose_place(first, out);
             self.release(skip, out);
         }
     }
@@ -156,7 +168,7 @@ impl Direction {
     }
 
     /// Appends the held segments that now follow on.
-    fn release(&mut self, skip: bool, out: &mut Vec<Join>) {
+    fn release(&mut self, skip: bool, out: &mut Found) {
         while let (Some(h), Some(next)) = (self.held.first(), self.next) {
             if ahead(h.seq, next) > 0 {
                 return;
@@ -171,7 +183,7 @@ impl Direction {
     }
 
     /// Adds a segment that starts at or before `next`, less what we have.
-    fn append(&mut self, seq: u32, data: &[u8], missing: usize, skip: bool, out: &mut Vec<Join>) {
+    fn append(&mut self, seq: u32, data: &[u8], missing: usize, skip: bool, out: &mut Found) {
         let next = self.next.unwrap_or(seq);
         let old = next.wrapping_sub(seq) as usize;
         if old >= data.len() + missing {
@@ -187,13 +199,14 @@ impl Direction {
                 self.tail = Vec::new();
                 self.total = 0;
             } else {
-                self.join(new, out);
+                self.join(new, &mut out.joins);
+                self.http.segment(new, old == 0, &mut out.requests);
             }
         }
         if missing > 0 {
             // Cut short by the capture: what follows does not join on.
             let next = seq.wrapping_add((data.len() + missing) as u32);
-            self.lose_place(next);
+            self.lose_place(next, out);
         }
     }
 
@@ -215,15 +228,16 @@ impl Direction {
     }
 
     /// Continues at `seq`, past bytes we will never see.
-    fn lose_place(&mut self, seq: u32) {
+    fn lose_place(&mut self, seq: u32, out: &mut Found) {
+        self.http.lose_place(&mut out.requests);
         self.next = Some(seq);
         self.tail.clear();
         self.total = 0;
         self.tls = None;
     }
 
-    fn restart(&mut self, seq: u32) {
-        self.lose_place(seq);
+    fn restart(&mut self, seq: u32, out: &mut Found) {
+        self.lose_place(seq, out);
         self.held = Vec::new();
         self.held_cost = 0;
     }
@@ -253,7 +267,7 @@ pub struct StreamTable {
     streams: HashMap<FlowKey, Stream>,
     bytes: usize,
     max_bytes: usize,
-    joins: Vec<Join>,
+    found: Found,
 }
 
 impl Default for StreamTable {
@@ -268,7 +282,7 @@ impl StreamTable {
     }
 
     fn with_limit(max_bytes: usize) -> Self {
-        StreamTable { streams: HashMap::new(), bytes: 0, max_bytes, joins: Vec::new() }
+        StreamTable { streams: HashMap::new(), bytes: 0, max_bytes, found: Found::default() }
     }
 
     pub fn len(&self) -> usize {
@@ -291,16 +305,19 @@ impl StreamTable {
         }
     }
 
-    /// Adds a packet to its stream and returns the joins it completes: none
-    /// for the first segment, one for the next in order, several when it fills
-    /// a gap. `start` is the sequence number of the sender's first byte, if
+    /// Adds a packet to its stream and returns what it completes. `start` is the sequence number of the sender's first byte, if
     /// its SYN was seen.
-    pub fn on_packet(&mut self, pkt: &Packet, start: Option<u32>) -> &[Join] {
-        self.joins.clear();
-        if !pkt.is_tcp() || pkt.payload.is_empty() {
-            return &self.joins;
+    pub fn on_packet(&mut self, pkt: &Packet, start: Option<u32>) -> &Found {
+        self.found.joins.clear();
+        self.found.requests.clear();
+        let done = pkt.tcp_flags.0 & (TcpFlags::FIN | TcpFlags::RST) != 0;
+        if !pkt.is_tcp() || (pkt.payload.is_empty() && !done) {
+            return &self.found;
         }
         let key = FlowKey::of(pkt);
+        if pkt.payload.is_empty() && !self.streams.contains_key(&key) {
+            return &self.found;
+        }
         let mut added = 0;
         let s = self.streams.entry(key).or_insert_with(|| {
             added = STREAM_COST;
@@ -318,12 +335,17 @@ impl StreamTable {
         if dir.next.is_none() && looks_like_handshake(&pkt.payload) {
             dir.tls = Some(Records::default());
         }
-        dir.segment(seq, start, &pkt.payload, pkt.payload_missing, both_tls, &mut self.joins);
+        if !pkt.payload.is_empty() {
+            dir.segment(seq, start, &pkt.payload, pkt.payload_missing, both_tls, &mut self.found);
+        }
+        if done {
+            dir.http.finish(&mut self.found.requests);
+        }
         self.bytes = self.bytes + dir.cost() - before;
         if self.bytes > self.max_bytes {
             self.evict();
         }
-        &self.joins
+        &self.found
     }
 
     /// Drops the least recently active streams until an eighth is free.
@@ -400,7 +422,7 @@ mod tests {
             let mut t = StreamTable::new();
             let mut got = Vec::new();
             for s in &segs {
-                for j in t.on_packet(s, Some(start)) {
+                for j in &t.on_packet(s, Some(start)).joins {
                     if got.is_empty() {
                         got.extend_from_slice(&j.data[..j.at]);
                     }
@@ -416,10 +438,10 @@ mod tests {
     #[test]
     fn keeps_a_short_tail_and_marks_mid_stream() {
         let mut t = StreamTable::new();
-        assert!(t.on_packet(&seg(1, 0, &[1; 512]), None).is_empty());
-        let j = t.on_packet(&seg(1, 512, &[2; 1400]), None)[0].clone();
+        assert!(t.on_packet(&seg(1, 0, &[1; 512]), None).joins.is_empty());
+        let j = t.on_packet(&seg(1, 512, &[2; 1400]), None).joins[0].clone();
         assert_eq!((j.from, j.at, j.data.len()), (0, 512, 1024), "all of the stream so far");
-        let j = t.on_packet(&seg(1, 1912, b"x"), None)[0].clone();
+        let j = t.on_packet(&seg(1, 1912, b"x"), None).joins[0].clone();
         assert_eq!((j.from, j.at, j.data.len()), (1, 513, 514), "one byte of context");
         assert_eq!((j.before, j.added), (1912, 1));
     }
@@ -431,7 +453,7 @@ mod tests {
         let mut joins = Vec::new();
         for i in 0..40 {
             // 1000 bytes at offset 6 never arrive.
-            joins.extend(t.on_packet(&seg(1, 1006 + i * 1000, &[i as u8; 1000]), None).to_vec());
+            joins.extend(t.on_packet(&seg(1, 1006 + i * 1000, &[i as u8; 1000]), None).joins.to_vec());
             check(&t);
         }
         assert_eq!(joins.len(), 39, "all but the first after the gap");
@@ -443,22 +465,22 @@ mod tests {
         let mut t = StreamTable::new();
         t.on_packet(&seg(1, 3_000_000, b"old connection"), None);
         t.on_packet(&seg(1, 1000, b"new "), None);
-        assert_eq!(t.on_packet(&seg(1, 1004, b"one"), None)[0].data, b"new one");
+        assert_eq!(t.on_packet(&seg(1, 1004, b"one"), None).joins[0].data, b"new one");
     }
 
     #[test]
     fn bytes_cut_by_the_capture_do_not_join() {
         let mut t = StreamTable::new();
         t.on_packet(&Packet { payload_missing: 100, ..seg(1, 0, b"abc") }, None);
-        assert!(t.on_packet(&seg(1, 103, b"def"), None).is_empty());
-        assert_eq!(t.on_packet(&seg(1, 106, b"ghi"), None)[0].data, b"defghi");
+        assert!(t.on_packet(&seg(1, 103, b"def"), None).joins.is_empty());
+        assert_eq!(t.on_packet(&seg(1, 106, b"ghi"), None).joins[0].data, b"defghi");
     }
 
     #[test]
     fn data_in_a_syn_starts_after_it() {
         let mut t = StreamTable::new();
         t.on_packet(&Packet { tcp_flags: TcpFlags(TcpFlags::SYN), ..seg(1, 99, b"ab") }, Some(100));
-        assert_eq!(t.on_packet(&seg(1, 102, b"cd"), Some(100))[0].data, b"abcd");
+        assert_eq!(t.on_packet(&seg(1, 102, b"cd"), Some(100)).joins[0].data, b"abcd");
     }
 
     #[test]
@@ -469,19 +491,34 @@ mod tests {
 
         let mut t = StreamTable::new();
         t.on_packet(&seg(1, 0, &hello), None);
-        assert_eq!(t.on_packet(&seg(1, n, &data), None).len(), 1, "the server has not answered");
+        assert_eq!(t.on_packet(&seg(1, n, &data), None).joins.len(), 1, "the server has not answered");
         t.on_packet(&reply(seg(1, 0, &hello)), None);
         let mut at = n + data.len() as u32;
         for part in data.chunks(7) {
-            assert!(t.on_packet(&seg(1, at, part), None).is_empty());
+            assert!(t.on_packet(&seg(1, at, part), None).joins.is_empty());
             at += part.len() as u32;
         }
-        assert!(t.on_packet(&reply(seg(1, n, &data)), None).is_empty());
+        assert!(t.on_packet(&reply(seg(1, n, &data)), None).joins.is_empty());
         check(&t);
 
         // No longer TLS: inspected again.
         t.on_packet(&seg(1, at, b"plain "), None);
-        assert_eq!(t.on_packet(&seg(1, at + 6, b"text"), None)[0].data, b"plain text");
+        assert_eq!(t.on_packet(&seg(1, at + 6, b"text"), None).joins[0].data, b"plain text");
+    }
+
+    #[test]
+    fn collected_requests_count_as_memory() {
+        let mut t = StreamTable::new();
+        for i in 0..100 {
+            t.on_packet(
+                &seg(1, i * 200, &[if i == 0 { &b"GET /"[..] } else { b"aaaaa" }, &[b'a'; 195]].concat()),
+                None,
+            );
+            check(&t);
+        }
+        t.on_packet(&seg(2, 0, &[b"GET /".to_vec(), vec![b'a'; 10_000]].concat()), None);
+        assert!(t.bytes() > 10_000, "{} bytes", t.bytes());
+        check(&t);
     }
 
     #[test]
@@ -494,7 +531,7 @@ mod tests {
         }
         check(&t);
         assert!(t.len() > 30, "{} streams left", t.len());
-        assert_eq!(t.on_packet(&seg(1_999, 600, b"x"), None).len(), 1);
+        assert_eq!(t.on_packet(&seg(1_999, 600, b"x"), None).joins.len(), 1);
         for key in t.streams.keys().copied().collect::<Vec<_>>() {
             t.remove(&key);
         }
