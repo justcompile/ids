@@ -286,7 +286,7 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 | `ids-server` | In-memory alert store, filtered stats, SSE, ingest API, embedded dashboard |
 | `ids-cli` | The `ids` binary |
 
-The engine is single-threaded and uses packet timestamps rather than wall-clock time, so replaying a pcap behaves exactly like live traffic. The pcap reader runs at about 600k packets/s on a laptop. In live mode, capture runs on its own thread; if the engine falls behind, packets are dropped rather than stalling capture, and the dropped packets are counted and reported.
+The engine is single-threaded and uses packet timestamps rather than wall-clock time, so replaying a pcap behaves exactly like live traffic. `ids pcap` runs at about 1.1 million packets/s on an Apple M4 Pro laptop (see [Benchmarks](#benchmarks)). In live mode, capture runs on its own thread; if the engine falls behind, packets are dropped rather than stalling capture, and the dropped packets are counted and reported.
 
 Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow and per-name table has a cap, so a flood of spoofed addresses levels off at about 340 MB. A full table drops the entries with the least evidence first, so a flood does not push out a beacon that is building up. The engine statistics list what each table holds as `tracked`.
 
@@ -308,6 +308,7 @@ make demo          # build, generate demo.pcap, analyse it
 make serve-demo    # dashboard with the demo replayed
 make sensor IFACE=en0   # live capture (sudo)
 make soak          # memory: a day of traffic, and floods
+make bench         # throughput, compared with the previous run
 ```
 
 Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev`.
@@ -322,6 +323,20 @@ Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live cap
 | `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64, Linux arm64 and macOS arm64 archives with checksums, publishes a GitHub release |
 
 Dependabot opens weekly grouped PRs for Cargo dependencies and GitHub Actions. To cut a release, bump `version` in `Cargo.toml`, then `git tag v0.2.0 && git push --tags`.
+
+### Benchmarks
+
+`make bench` measures decoding, rule matching by kind of packet, and the whole engine with [Criterion](https://github.com/criterion-rs/criterion.rs) in under a minute. Each run is compared with the previous one on the same machine, and changes over 5% are reported; `make bench BENCH=engine` runs a subset. To check a change, run it on `main` first, then on your branch. CI only checks that the benchmarks compile, because shared runners are too noisy to compare.
+
+One core of an Apple M4 Pro, December 2026, with ordinary synthetic traffic:
+
+| Whole engine, already decoded packets | Packets/s | Per packet |
+|---|---|---|
+| no rules | 2.76 million | 0.36 µs |
+| 40 network rules (32 ship) | 1.45 million | 0.69 µs |
+| 400 network rules | 242,000 | 4.1 µs |
+
+Every rule is tried on every packet, so cost grows with the number of rules.
 
 ### Fuzzing
 
