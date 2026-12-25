@@ -106,10 +106,23 @@ rules:
     title: Log4Shell JNDI lookup (CVE-2021-44228)
     severity: critical
     tags: [web, rce, cve-2021-44228, T1190]
-    description: A ${jndi:...} lookup string, including common obfuscations, in any TCP payload.
+    description: A ${jndi:...} lookup string in any TCP payload, also URL-encoded or with letters hidden in nested lookups.
     network:
       proto: tcp
-      regex: '(?i)\$\{(\s*\$\{[^}]*\}\s*)*\s*j(\$\{[^}]*\})*n(\$\{[^}]*\})*d(\$\{[^}]*\})*i(\$\{[^}]*\})*:|\$\{(\s*\$\{[^}]*\}\s*)+:'
+      # $ { } : may be URL-encoded. The three parts are: a plain ${jndi: ; one with
+      # letters in nested lookups, as in ${j${lower:n}di: ; and only nested
+      # lookups. The second is built up a letter a line. Up to the first nested
+      # lookup the letters must be plain, so ${j}${n}${d}${i}: does not match.
+      regex: |
+        (?ix)
+        (\$|%24)(\{|%7b) \s* jndi (:|%3a)
+        | (\$|%24)(\{|%7b) \s* (((((
+            (\$|%24)(\{|%7b)[^}]* ((\$|%24)(\{|%7b)[^}]*|(\}|%7d)|['\s])* j | j (\$|%24)(\{|%7b)[^}]* )
+            ((\$|%24)(\{|%7b)[^}]*|(\}|%7d)|['\s])* n | jn (\$|%24)(\{|%7b)[^}]* )
+            ((\$|%24)(\{|%7b)[^}]*|(\}|%7d)|['\s])* d | jnd (\$|%24)(\{|%7b)[^}]* )
+            ((\$|%24)(\{|%7b)[^}]*|(\}|%7d)|['\s])* [iı] | jndi (\$|%24)(\{|%7b)[^}]* )
+            ((\$|%24)(\{|%7b)[^}]*|(\}|%7d)|['\s])* (:|%3a) )
+        | (\$|%24)(\{|%7b) ( \s* (\$|%24)(\{|%7b) [^}]* (\}|%7d) \s* )+ (:|%3a)
 
   - id: NET-1015
     title: Shellshock attempt (CVE-2014-6271)
