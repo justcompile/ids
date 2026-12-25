@@ -123,6 +123,14 @@ fn udp_frame(src: Ipv4Addr, sp: u16, dst: Ipv4Addr, dp: u16, payload: &[u8]) -> 
     out
 }
 
+/// A TLS record of `n` bytes in all, with filler for its (encrypted) body.
+fn tls_record(kind: u8, n: usize) -> Vec<u8> {
+    let mut r = vec![0x17; n];
+    let [hi, lo] = ((n - 5) as u16).to_be_bytes();
+    r[..5].copy_from_slice(&[kind, 3, 3, hi, lo]);
+    r
+}
+
 struct Gen {
     rng: Rng,
     frames: Vec<Frame>,
@@ -148,14 +156,16 @@ impl Gen {
                 t += 0.0005;
             }
         }
-        let mut remaining = resp_len;
+        // A TLS server answers with a handshake record, then encrypted data.
+        let reply = if tls::looks_like_handshake(req) {
+            [tls_record(22, 127), tls_record(23, resp_len - 127)].concat()
+        } else {
+            vec![b'x'; resp_len]
+        };
         t += rtt / 2.0;
-        while remaining > 0 {
-            let n = remaining.min(1400);
-            let body = vec![b'x'; n];
-            self.frames.push((t, tcp_frame(s.0, s.1, c.0, c.1, sseq, cseq, "PA", &body)));
-            sseq = sseq.wrapping_add(n as u32);
-            remaining -= n;
+        for body in reply.chunks(1400) {
+            self.frames.push((t, tcp_frame(s.0, s.1, c.0, c.1, sseq, cseq, "PA", body)));
+            sseq = sseq.wrapping_add(body.len() as u32);
             t += 0.0003;
         }
         t += rtt / 2.0;
@@ -297,7 +307,7 @@ pub fn generate(opts: &SynthOptions) -> (Vec<Frame>, SynthSummary) {
                 // one segment, like modern browsers), then encrypted data.
                 let padding = if req_len.is_multiple_of(2) { 1_500 } else { 0 };
                 let mut req = tls::build_client_hello(Some(name), &[b"h2", b"http/1.1"], padding);
-                req.extend(vec![0x17u8; req_len]);
+                req.extend(tls_record(23, req_len));
                 let sp = g.rng.port();
                 if req_len.is_multiple_of(3) {
                     // About a third over HTTP/3 instead.

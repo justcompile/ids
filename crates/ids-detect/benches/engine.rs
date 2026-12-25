@@ -100,20 +100,34 @@ fn bench_rules(c: &mut Criterion) {
     g.finish();
 }
 
+/// A bulk transfer that is not encrypted: every segment is full, and joins
+/// the one before it. The worst case for following TCP streams.
+fn plaintext_transfer() -> Vec<Packet> {
+    let mut p = packets().into_iter().find(|p| p.transport == Transport::Tcp && !p.tcp_flags.is_syn()).unwrap();
+    let line = b"2026-01-01 12:00:00 INFO request served path=/static/app.js status=200 bytes=18234\n";
+    p.payload = line.iter().copied().cycle().take(1400).collect();
+    p.wire_len = 1454;
+    p.app = AppLayer::None;
+    let segment = |i: u32| Packet { tcp_seq: i * 1400, ..p.clone() };
+    (0..5_000).map(segment).collect()
+}
+
 /// Decoded packets through every detector, with no, 40 and 400 rules.
 fn bench_engine(c: &mut Criterion) {
-    let packets = packets();
+    let (packets, transfer) = (packets(), plaintext_transfer());
     let cfg = DetectConfig::default();
     let mut g = c.benchmark_group("engine");
-    g.throughput(Throughput::Elements(packets.len() as u64));
-    for n in [0].into_iter().chain(RULE_COUNTS) {
+    for (name, packets, n) in
+        [("capture", &packets, 0), ("capture", &packets, 40), ("capture", &packets, 400), ("plaintext", &transfer, 40)]
+    {
         let set = rules(n);
-        g.bench_function(BenchmarkId::new("capture", n), |b| {
+        g.throughput(Throughput::Elements(packets.len() as u64));
+        g.bench_function(BenchmarkId::new(name, n), |b| {
             b.iter_batched(
                 || Engine::new(&cfg, set.clone()).unwrap(),
                 |mut engine| {
                     let mut out = Vec::new();
-                    for p in &packets {
+                    for p in packets {
                         engine.process_packet(p, &mut out);
                     }
                     assert!(out.is_empty(), "ordinary traffic raised alerts");

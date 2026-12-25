@@ -736,7 +736,7 @@ mod tests {
             ..Default::default()
         };
         let mut det = IntelDetector::new(&cfg, &BTreeMap::new()).unwrap();
-        let old = FlowUpdate { is_new: false, to_server: true };
+        let old = FlowUpdate { is_new: false, to_server: true, stream_start: None };
         let tls_at = |t: f64| {
             let mut p = tcp("192.168.1.5", 50000, "203.0.113.9", 443, 0x18, t);
             p.app = AppLayer::Tls(h.clone());
@@ -773,7 +773,7 @@ mod tests {
         next.add_list(ListInfo { name: "n".into(), ..Default::default() }, "203.0.113.9\n");
         det.feed().publish(next);
         det.gc(3900.0);
-        let new = FlowUpdate { is_new: true, to_server: true };
+        let new = FlowUpdate { is_new: true, to_server: true, stream_start: None };
         let before = out.len();
         det.on_packet(&tcp("192.168.1.7", 50002, "203.0.113.9", 22, 0x02, 3900.0), &new, &mut out);
         assert_eq!(out.len(), before + 1);

@@ -65,6 +65,12 @@ impl Content {
         self.finder.find(hay).is_some()
     }
 
+    /// Whether an occurrence begins before `at` and ends after it.
+    pub fn find_across(&self, hay: &[u8], at: usize) -> bool {
+        let reach = self.finder.needle().len() - 1;
+        self.find(&hay[at.saturating_sub(reach)..hay.len().min(at + reach)])
+    }
+
     #[cfg(test)]
     pub fn needle(&self) -> &[u8] {
         self.finder.needle()

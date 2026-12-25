@@ -97,6 +97,15 @@ fn spoofed_flood_is_bounded_and_hides_nothing() {
 }
 
 #[test]
+fn half_finished_streams_are_bounded() {
+    // Each new source sends a little data, and a segment with a gap before it.
+    flood(&mut engine(), 0.0, |i, t| {
+        let base = syn(scattered(i / 2), [10, 0, 0, 10].into(), 80, t);
+        Packet { tcp_flags: TcpFlags(TcpFlags::ACK), tcp_seq: i % 2 * 2_000, payload: vec![b'x'; 700], ..base }
+    });
+}
+
+#[test]
 fn sweeping_the_internet_is_bounded() {
     let alerts = flood(&mut engine(), 0.0, |i, t| syn([10, 0, 0, 66].into(), scattered(i), 445, t));
     assert!(alerts.iter().any(|a| a.rule_id == "BHV-HOSTSWEEP"));
