@@ -10,6 +10,7 @@ pub mod http;
 pub mod names;
 pub mod packet;
 pub mod quic;
+pub mod stream;
 pub mod synth;
 pub mod tls;
 

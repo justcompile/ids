@@ -5,15 +5,16 @@
 use crate::anomaly::AnomalyDetector;
 use crate::behavior::*;
 use crate::intel::{IntelDetector, IntelFeed, IntelSet};
-use crate::rules::{PacketCtx, RuleSet, ThresholdTracker};
+use crate::rules::{JoinCtx, NetRule, PacketCtx, RuleSet, ThresholdTracker};
 use crate::suppress::Suppressions;
 use crate::window::make_room;
 use ids_core::config::DetectConfig;
 use ids_core::{Alert, HostEvent};
 use ids_net::names::NameCache;
 use ids_net::quic::InitialAssembler;
+use ids_net::stream::StreamTable;
 use ids_net::tls::HelloAssembler;
-use ids_net::{AppLayer, FlowTable, Packet, Transport};
+use ids_net::{AppLayer, FlowKey, FlowTable, Packet, Transport};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
@@ -78,11 +79,47 @@ fn settle(suppress: &Suppressions, stats: &mut EngineSnapshot, detector: &str, b
     }
 }
 
+fn stream_rules(rules: &RuleSet) -> Vec<usize> {
+    (0..rules.net.len()).filter(|&i| rules.net[i].searches_stream()).collect()
+}
+
+/// Raises the alert for a network rule that matched, unless it is suppressed
+/// or its threshold says not to.
+fn signature(
+    rule: &NetRule,
+    pkt: &Packet,
+    suppress: &Suppressions,
+    thresholds: &mut ThresholdTracker,
+    stats: &mut EngineSnapshot,
+    raise: impl FnOnce() -> Alert,
+    out: &mut Vec<Alert>,
+) {
+    let (id, src, dst) = (&rule.meta.id, Some(pkt.src_ip), Some(pkt.dst_ip));
+    // Checked before the threshold: a silenced source must not use up
+    // a limit it shares with others (`track: by_dst` or `by_rule`).
+    if suppress.matches(id, src, dst) {
+        stats.suppressed += 1;
+        return;
+    }
+    let alert = match &rule.meta.threshold {
+        None => raise(),
+        Some(t) => match thresholds.check(id, t, src, dst, pkt.ts_secs()) {
+            Some(count) => raise().detail("match_count", count),
+            None => return,
+        },
+    };
+    out.push(alert);
+    *stats.alerts_by_detector.entry("signature".into()).or_default() += 1;
+}
+
 pub struct Engine {
     rules: RuleSet,
+    /// Which network rules are also checked across TCP segments.
+    stream_rules: Vec<usize>,
     suppress: Suppressions,
     thresholds: ThresholdTracker,
     flows: FlowTable,
+    streams: StreamTable,
     net: Vec<Box<dyn NetDetector>>,
     host: Vec<Box<dyn HostDetector>>,
     anomaly: Option<AnomalyDetector>,
@@ -129,10 +166,12 @@ impl Engine {
         let stats =
             EngineSnapshot { rules_network: rules.net.len(), rules_host: rules.host.len(), ..Default::default() };
         Ok(Engine {
+            stream_rules: stream_rules(&rules),
             rules,
             suppress,
             thresholds: ThresholdTracker::default(),
             flows: FlowTable::new(cfg.flow_timeout_secs as f64, cfg.max_flows),
+            streams: StreamTable::new(),
             net,
             host,
             anomaly,
@@ -153,6 +192,7 @@ impl Engine {
     pub fn replace_rules(&mut self, rules: RuleSet) {
         self.stats.rules_network = rules.net.len();
         self.stats.rules_host = rules.host.len();
+        self.stream_rules = stream_rules(&rules);
         let old = std::mem::replace(&mut self.rules, rules);
         let (old, new) = (old.thresholds(), self.rules.thresholds());
         self.thresholds.retain_rules(|id| new.get(id).is_some_and(|t| old.get(id) == Some(t)));
@@ -204,27 +244,30 @@ impl Engine {
 
         // Signatures.
         let mut cx = PacketCtx::new(pkt);
-        for rule in &self.rules.net {
+        let mut matched = Vec::new();
+        for (i, rule) in self.rules.net.iter().enumerate() {
             if !rule.matches(&mut cx) {
                 continue;
             }
-            // Checked before the threshold: a silenced source must not use up
-            // a limit it shares with others (`track: by_dst` or `by_rule`).
-            if self.suppress.matches(&rule.meta.id, Some(pkt.src_ip), Some(pkt.dst_ip)) {
-                self.stats.suppressed += 1;
-                continue;
-            }
-            let fire = match &rule.meta.threshold {
-                Some(t) => self.thresholds.check(&rule.meta.id, t, Some(pkt.src_ip), Some(pkt.dst_ip), now).map(Some),
-                None => Some(None),
-            };
-            if let Some(count) = fire {
-                let mut a = rule.alert(pkt);
-                if let Some(c) = count {
-                    a = a.detail("match_count", c);
+            matched.push(i);
+            let raise = || rule.alert(pkt);
+            signature(rule, pkt, &self.suppress, &mut self.thresholds, &mut self.stats, raise, out);
+        }
+
+        // Signatures split over several TCP segments.
+        if flow.is_new {
+            self.streams.remove(&FlowKey::of(pkt)); // the ports were reused
+        }
+        for join in self.streams.on_packet(pkt, flow.stream_start) {
+            let mut cx = JoinCtx::new(join);
+            for &i in &self.stream_rules {
+                let rule = &self.rules.net[i];
+                // A segment that resends old bytes can match alone and here.
+                if !rule.matches_join(pkt, &mut cx) || matched.contains(&i) {
+                    continue;
                 }
-                out.push(a);
-                *self.stats.alerts_by_detector.entry("signature".into()).or_default() += 1;
+                let raise = || rule.join_alert(pkt, join);
+                signature(rule, pkt, &self.suppress, &mut self.thresholds, &mut self.stats, raise, out);
             }
         }
 
@@ -251,7 +294,9 @@ impl Engine {
 
         if now - self.last_expire >= 1.0 || self.flows.overfull() {
             self.last_expire = now;
-            self.flows.expire(now);
+            for flow in self.flows.expire(now) {
+                self.streams.remove(&flow.key());
+            }
         }
         self.maybe_gc(now);
         // Name the destination from the source's DNS lookups.
@@ -361,6 +406,7 @@ impl Engine {
     fn tracked(&self) -> BTreeMap<&'static str, usize> {
         let mut t = BTreeMap::from([
             ("flows", self.flows.len()),
+            ("streams", self.streams.len()),
             ("talkers", self.talkers.len()),
             ("thresholds", self.thresholds.len()),
             ("dns_names", self.names.len()),

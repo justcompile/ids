@@ -16,10 +16,12 @@ pub struct FlowKey {
 
 impl FlowKey {
     pub fn of(pkt: &Packet) -> FlowKey {
-        let s = (pkt.src_ip, pkt.src_port);
-        let d = (pkt.dst_ip, pkt.dst_port);
+        Self::between((pkt.src_ip, pkt.src_port), (pkt.dst_ip, pkt.dst_port), pkt.transport)
+    }
+
+    fn between(s: (IpAddr, u16), d: (IpAddr, u16), transport: Transport) -> FlowKey {
         let (a, b) = if s <= d { (s, d) } else { (d, s) };
-        FlowKey { a, b, transport: pkt.transport }
+        FlowKey { a, b, transport }
     }
 }
 
@@ -29,6 +31,8 @@ pub struct Flow {
     pub client: (IpAddr, u16),
     pub server: (IpAddr, u16),
     pub transport: &'static str,
+    #[serde(skip)]
+    proto: Transport,
     pub first_ts: f64,
     pub last_ts: f64,
     pub pkts_to_server: u64,
@@ -38,9 +42,18 @@ pub struct Flow {
     pub syn_seen: bool,
     pub synack_seen: bool,
     pub closed: bool,
+    /// Sequence number of each side's first byte, if its SYN was seen.
+    #[serde(skip)]
+    start_to_server: Option<u32>,
+    #[serde(skip)]
+    start_to_client: Option<u32>,
 }
 
 impl Flow {
+    pub fn key(&self) -> FlowKey {
+        FlowKey::between(self.client, self.server, self.proto)
+    }
+
     pub fn duration(&self) -> f64 {
         self.last_ts - self.first_ts
     }
@@ -56,6 +69,8 @@ pub struct FlowUpdate {
     pub is_new: bool,
     /// The packet travels client → server.
     pub to_server: bool,
+    /// Sequence number of the sender's first byte, if its SYN was seen.
+    pub stream_start: Option<u32>,
 }
 
 pub struct FlowTable {
@@ -113,6 +128,7 @@ impl FlowTable {
                 client,
                 server,
                 transport: pkt.transport.name(),
+                proto: pkt.transport,
                 first_ts: ts,
                 last_ts: ts,
                 pkts_to_server: 0,
@@ -122,6 +138,8 @@ impl FlowTable {
                 syn_seen: false,
                 synack_seen: false,
                 closed: false,
+                start_to_server: None,
+                start_to_client: None,
             }
         });
         if is_new {
@@ -135,6 +153,11 @@ impl FlowTable {
             flow.pkts_to_client += 1;
             flow.bytes_to_client += len;
         }
+        let start = if to_server { &mut flow.start_to_server } else { &mut flow.start_to_client };
+        if pkt.is_tcp() && pkt.tcp_flags.has(TcpFlags::SYN) {
+            *start = Some(pkt.tcp_seq.wrapping_add(1));
+        }
+        let stream_start = *start;
         flow.last_ts = flow.last_ts.max(ts);
         if pkt.transport == Transport::Tcp {
             let f = pkt.tcp_flags;
@@ -148,7 +171,7 @@ impl FlowTable {
                 flow.closed = true;
             }
         }
-        FlowUpdate { is_new, to_server }
+        FlowUpdate { is_new, to_server, stream_start }
     }
 
     /// Removes and returns flows idle for longer than the timeout (closed TCP

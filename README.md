@@ -294,7 +294,7 @@ Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow 
 
 - **Threat intel is plain text only.** STIX/TAXII feeds and CSV or JSON exports are not read; convert them to one indicator per line.
 - **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
-- **No TCP stream reassembly.** Content and HTTP matching inspect individual segments, so a pattern split across two segments is missed.
+- **HTTP requests are read from one segment.** `content` and `regex` rules also find matches split over TCP segments, in any order, up to 512 bytes either side of a join. `http` rules do not yet: a request split over segments can be missed.
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
 - **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
@@ -332,15 +332,16 @@ One core of an Apple M4 Pro, December 2026, with ordinary synthetic traffic:
 
 | Whole engine, already decoded packets | Packets/s | Per packet |
 |---|---|---|
-| no rules | 2.76 million | 0.36 µs |
-| 40 network rules (32 ship) | 1.45 million | 0.69 µs |
-| 400 network rules | 242,000 | 4.1 µs |
+| no rules | 2.46 million | 0.41 µs |
+| 40 network rules (32 ship) | 1.32 million | 0.76 µs |
+| 400 network rules | 231,000 | 4.3 µs |
+| 40 rules, bulk transfer in plaintext | 405,000 | 2.5 µs |
 
-Every rule is tried on every packet, so cost grows with the number of rules.
+Every rule is tried on every packet, so cost grows with the number of rules. Unencrypted streams cost more because rules also search across the joins between segments; TLS connections are skipped.
 
 ### Fuzzing
 
-Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), `quic` (Initial packets, raw and properly encrypted), `engine` (frames and log lines through every detector with the shipped rules), and `intel` (threat-intel lists, which come from downloads). Seeds from the synthetic capture are in `fuzz/seeds/`.
+Everything that reads bytes from the network or a capture file has a [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) target in `fuzz/`: `capture` (pcap and pcapng files), `decode` (single frames of each link type, including ones cut by snaplen), `dns`, `http`, `tls`, `tls_assembler` (ClientHellos split over segments), `stream` (TCP segments in any order), `quic` (Initial packets, raw and properly encrypted), `engine` (frames and log lines through every detector with the shipped rules), and `intel` (threat-intel lists, which come from downloads). Seeds from the synthetic capture are in `fuzz/seeds/`.
 
 ```sh
 rustup toolchain install nightly && cargo install cargo-fuzz

@@ -32,7 +32,8 @@ use anyhow::{bail, Context};
 use content::Content;
 use ids_core::util::printable_excerpt;
 use ids_core::{Alert, AlertSource, DetectionKind, HostEvent, HostEventKind, Severity};
-use ids_net::{Packet, TcpFlags, Transport};
+use ids_net::stream::Join;
+use ids_net::{AppLayer, Packet, TcpFlags, Transport};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -508,9 +509,29 @@ impl<'a> PacketCtx<'a> {
     }
 }
 
+/// The bytes around a join, shared by all rules.
+pub struct JoinCtx<'a> {
+    join: &'a Join,
+    lower: Option<Vec<u8>>,
+}
+
+impl<'a> JoinCtx<'a> {
+    pub fn new(join: &'a Join) -> Self {
+        JoinCtx { join, lower: None }
+    }
+
+    fn bytes(&mut self, nocase: bool) -> &[u8] {
+        if !nocase {
+            return &self.join.data;
+        }
+        self.lower.get_or_insert_with(|| self.join.data.to_ascii_lowercase())
+    }
+}
+
 impl NetRule {
-    pub fn matches(&self, cx: &mut PacketCtx<'_>) -> bool {
-        let p = cx.pkt;
+    /// Everything but the payload and what is parsed from it.
+    #[inline(always)] // once per rule and packet
+    fn header_matches(&self, p: &Packet) -> bool {
         if let Some(proto) = self.proto {
             if p.transport != proto {
                 return false;
@@ -536,9 +557,70 @@ impl NetRule {
                 return false;
             }
         }
-        if self.min_payload.is_some_and(|m| p.payload_len() < m)
-            || self.max_payload.is_some_and(|m| p.payload_len() > m)
-        {
+        true
+    }
+
+    #[inline(always)]
+    fn size_matches(&self, len: usize) -> bool {
+        self.min_payload.is_none_or(|m| len >= m) && self.max_payload.is_none_or(|m| len <= m)
+    }
+
+    /// Whether the rule searches the payload itself, so that a match can be
+    /// split over TCP segments.
+    pub fn searches_stream(&self) -> bool {
+        (!self.contents.is_empty() || self.regex.is_some())
+            && self.proto.is_none_or(|p| p == Transport::Tcp)
+            && self.http.is_none()
+            && self.dns.is_none()
+            && self.tls.is_none()
+    }
+
+    /// Whether a segment completes a match that began in earlier ones. `p` is
+    /// the packet that brought the segment, or that filled the gap before it.
+    ///
+    /// Each match is reported once. The segment was checked on its own when it
+    /// arrived, and the stream before it at the previous join.
+    pub fn matches_join(&self, p: &Packet, cx: &mut JoinCtx<'_>) -> bool {
+        if !self.searches_stream() || !self.header_matches(p) {
+            return false;
+        }
+        let j = cx.join;
+        let all = 0..j.data.len();
+        self.searches(cx, all.clone(), j.from, j.before + j.added)
+            && !self.searches(cx, j.at..all.end, 0, j.added)
+            && (!self.searches(cx, 0..j.at, j.from, j.before) || self.new_match_across(cx))
+    }
+
+    /// Matches part of a join, as a payload of `len` bytes, from offset `from`.
+    fn searches(&self, cx: &mut JoinCtx<'_>, part: std::ops::Range<usize>, from: usize, len: usize) -> bool {
+        self.size_matches(len)
+            && self.contents.iter().all(|c| c.find(&cx.bytes(self.nocase)[part.clone()][from..]))
+            && self.regex.as_ref().is_none_or(|r| r.is_match_at(&cx.join.data[part], from))
+    }
+
+    /// For a stream that matched before: is there another match, across the
+    /// join? A match that only grew longer (`.*`) is not another one.
+    fn new_match_across(&self, cx: &mut JoinCtx<'_>) -> bool {
+        let Join { from, at, .. } = *cx.join;
+        let hay = cx.bytes(self.nocase);
+        if self.contents.iter().any(|c| c.find_across(&hay[from..], at - from)) {
+            return true;
+        }
+        let Some(r) = &self.regex else { return false };
+        let data = &cx.join.data;
+        let mut pos = from;
+        while let Some(m) = r.find_at(data, pos).filter(|m| m.start() < at) {
+            if m.end() > at && r.find_at(&data[..at], m.start()).is_none_or(|old| old.start() != m.start()) {
+                return true;
+            }
+            pos = m.end().max(m.start() + 1);
+        }
+        false
+    }
+
+    pub fn matches(&self, cx: &mut PacketCtx<'_>) -> bool {
+        let p = cx.pkt;
+        if !self.header_matches(p) || !self.size_matches(p.payload_len()) {
             return false;
         }
         if let Some(h) = &self.http {
@@ -610,6 +692,15 @@ impl NetRule {
             }
         }
         true
+    }
+
+    /// The alert for [`matches_join`](Self::matches_join), quoting the bytes
+    /// around the join.
+    pub fn join_alert(&self, p: &Packet, join: &Join) -> Alert {
+        const BEFORE: usize = 100;
+        let start = join.from.max(join.at.saturating_sub(BEFORE));
+        let around = Packet { payload: join.data[start..].to_vec(), app: AppLayer::None, ..p.clone() };
+        self.alert(&around).detail("payload_len", p.payload_len()).detail("reassembled", true)
     }
 
     pub fn alert(&self, p: &Packet) -> Alert {

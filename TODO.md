@@ -17,7 +17,7 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 
 ## 2. Detection coverage
 
-- [ ] **TCP stream reassembly** (L). Today content/HTTP rules see single segments, so split payloads evade them. Reassemble per flow with a byte cap per direction and run payload rules over the stream; this is the biggest evasion gap.
+- [ ] **TCP stream reassembly** (L). Done: segments are put in order per flow (64 MB cap in total) and `content`/`regex` rules match across them. Next: whole HTTP requests, including pipelined ones and the first 8 KB of a body; then move `tls::HelloAssembler` onto the same layer and alert on conflicting retransmissions (`BHV-TCP-OVERLAP`).
 - [x] **TLS metadata** (M). ClientHello SNI, ALPN and JA4 (reassembled when split across segments), a `tls: { sni, ja4, alpn }` rule section and three TLS rules. QUIC v1/v2 Initial packets are decrypted for the same fields. Alerts are named from the source's DNS lookups (`dst_name`), ECH is flagged, and NET-1073/1074 flag DNS over HTTPS, TLS and QUIC.
 - [x] **Threat-intel lists** (M). IP/CIDR, domain and JA4 lists from files or HTTPS feeds, refreshed while running, matched by a dedicated detector (`INTEL-*` alerts); `ids intel update|list|lookup`.
 - [ ] **STIX/TAXII and CSV intel feeds** (M). Read TAXII 2.1 collections and abuse.ch's CSV/JSON exports directly, and URL indicators (match HTTP requests by host and path).
