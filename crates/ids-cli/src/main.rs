@@ -168,8 +168,10 @@ const DEFAULT_CONFIG: &str = "ids.toml";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
-fn install_ctrlc(notify: Option<Arc<tokio::sync::Notify>>) -> anyhow::Result<()> {
-    ctrlc::set_handler(move || {
+/// Stops cleanly on Ctrl-C, and on SIGTERM: how systemd and containers stop
+/// a service. A second signal exits at once.
+fn install_stop(notify: Option<Arc<tokio::sync::Notify>>) -> anyhow::Result<()> {
+    let stop = move || {
         if STOP.swap(true, Ordering::SeqCst) {
             eprintln!("\nforced exit");
             std::process::exit(130);
@@ -178,8 +180,16 @@ fn install_ctrlc(notify: Option<Arc<tokio::sync::Notify>>) -> anyhow::Result<()>
         if let Some(n) = &notify {
             n.notify_one();
         }
-    })
-    .context("installing Ctrl-C handler")
+    };
+    #[cfg(unix)]
+    {
+        // Not ctrlc's `termination` feature: that takes SIGHUP too, which reloads.
+        let mut signals = signal_hook::iterator::Signals::new([signal_hook::consts::SIGTERM])
+            .context("installing SIGTERM handler")?;
+        let stop = stop.clone();
+        std::thread::Builder::new().name("ids-stop".into()).spawn(move || signals.forever().for_each(|_| stop()))?;
+    }
+    ctrlc::set_handler(stop).context("installing Ctrl-C handler")
 }
 
 fn main() {
@@ -504,7 +514,7 @@ fn wait_for_stop() {
 }
 
 fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Result<()> {
-    install_ctrlc(None)?;
+    install_stop(None)?;
     let rules = pipeline::rules(cfg, explicit_rules)?;
     let (reloader, updates) = origin.reloader(&rules);
     let engine = Engine::new(&cfg.detect, rules)?;
@@ -540,7 +550,7 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Res
 }
 
 fn cmd_agent(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Result<()> {
-    install_ctrlc(None)?;
+    install_stop(None)?;
     let rules = pipeline::rules(cfg, explicit_rules)?;
     let (reloader, updates) = origin.reloader(&rules);
     let engine = Engine::new(&cfg.detect, rules)?;
@@ -609,7 +619,7 @@ fn spawn_replay(files: Vec<PathBuf>, speed: f64, tx: Sender<Packet>) -> std::thr
 
 fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts) -> anyhow::Result<()> {
     let notify = Arc::new(tokio::sync::Notify::new());
-    install_ctrlc(Some(notify.clone()))?;
+    install_stop(Some(notify.clone()))?;
     let state = ids_server::ServerState::new(cfg.server.max_alerts, cfg.server.token.clone());
     if let Some(p) = cfg.general.alert_log.as_ref().filter(|p| p.exists()) {
         let n = state.load_history(p)?;

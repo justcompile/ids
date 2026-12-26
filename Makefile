@@ -8,6 +8,9 @@ DEMO    ?= demo.pcap
 PREFIX  ?= /usr/local
 TARGET  ?= tls
 FUZZ_SECS ?= 60
+CONTAINER ?= $(shell command -v podman || command -v docker)
+DISTROS ?= docker.io/rockylinux/rockylinux:9 docker.io/rockylinux/rockylinux:10 \
+           docker.io/library/amazonlinux:2023 docker.io/library/debian:12 docker.io/library/debian:13
 FUZZ_TARGETS := capture decode dns http tls tls_assembler stream quic engine intel
 # Always this machine's own target: a prebuilt cargo-fuzz (CI's is a static
 # musl binary) otherwise builds for the platform it was compiled for.
@@ -17,7 +20,7 @@ FUZZ_CARGO   := cargo +nightly fuzz
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e soak bench fmt fmt-check clippy lint check \
         rules-check fuzz fuzz-build fuzz-all fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
-        uninstall clean
+        uninstall clean linux linux-test
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target> [IFACE=en0] [LISTEN=127.0.0.1:8080]\n\n"} \
@@ -33,6 +36,16 @@ release: ## Optimised build (target/release/ids)
 
 build-nopcap: ## Build without libpcap (offline analysis only)
 	$(CARGO) build --release --no-default-features
+
+linux: ## Build for any Linux with glibc 2.28+, in a container (target/linux/ids)
+	$(CONTAINER) run --rm --security-opt label=disable -v "$(CURDIR)":/src docker.io/library/almalinux:8 \
+		/src/packaging/build-linux.sh
+
+linux-test: ## Run target/linux/ids on each supported distribution
+	@set -e; for image in $(DISTROS); do \
+		$(CONTAINER) run --rm --security-opt label=disable --cap-add NET_RAW -v "$(CURDIR)":/src:ro $$image \
+			bash /src/packaging/smoke-test.sh /src/target/linux/ids /src/rules; \
+	done
 
 $(BIN): $(shell find crates -name '*.rs' -o -name '*.toml' -o -name '*.html') Cargo.toml
 	$(CARGO) build --release

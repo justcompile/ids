@@ -166,3 +166,37 @@ fn reload_by_api_and_signal() {
     assert_eq!((v["suppressions"].as_u64(), v["restart_needed"].as_bool()), (Some(1), Some(true)));
     wait_for(4);
 }
+
+#[cfg(unix)]
+#[test]
+fn sigterm_stops_cleanly_and_saves_the_baseline() {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(ids(&["synth", "d.pcap"], dir.path()).status.success());
+    std::fs::write(dir.path().join("ids.toml"), "[detect.anomaly]\nbaseline_path = \"base.json\"\n").unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    let child = Command::new(env!("CARGO_BIN_EXE_ids"))
+        .args(["serve", "--quiet", "--listen", &addr, "--replay", "d.pcap", "--replay-speed", "1"])
+        .current_dir(dir.path())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut running = Running(child);
+    let mut tries = 0..100;
+    while ureq::get(&format!("http://{addr}/api/stats")).call().is_err() {
+        tries.next().expect("the server never started");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let pid = running.0.id().to_string();
+    assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+    let mut tries = 0..100;
+    let status = loop {
+        if let Some(status) = running.0.try_wait().unwrap() {
+            break status;
+        }
+        tries.next().expect("still running after SIGTERM");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(status.success(), "{status}");
+    assert!(dir.path().join("base.json").exists());
+}
