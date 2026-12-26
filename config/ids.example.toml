@@ -44,7 +44,7 @@ HOME_NET = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10"
 EXTERNAL_NET = "!$HOME_NET"
 
 # Port scans / host sweeps: many distinct ports (or hosts) probed within the
-# window, most of them unanswered.
+# window, most of them still unanswered two seconds later.
 [detect.portscan]
 enabled = true
 window_secs = 60

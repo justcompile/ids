@@ -11,7 +11,7 @@ use std::net::IpAddr;
 /// No table may hold more entries than this, however hostile the traffic.
 fn limit(table: &str) -> usize {
     match table {
-        "portscan" => 700_000, // probes and two cooldown tables
+        "portscan" => 800_000, // probes, waiting checks and two cooldown tables
         "flows" => 220_001,    // max_flows plus the slack before early expiry
         "anomaly" => 220_000,  // peers of one busy host, hosts, cooldown
         "dns_tunnel" => 300_000,

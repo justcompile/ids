@@ -18,16 +18,21 @@
 //! not alert on trivial changes, and anomalous buckets are learned with a
 //! damped weight so an attacker cannot quickly "teach" the model.
 //!
+//! Alerts name the busiest peers and ports of the bucket (`top_peers`,
+//! `top_ports`), to show what a spike was.
+//!
 //! The learned baseline serialises to JSON so it can be trained on a capture
 //! (`ids pcap --learn`) and loaded by a live sensor.
 
 use crate::rules::IpList;
-use crate::window::{Cooldown, MAX_KEYS};
+use crate::window::{make_room, Cooldown, MAX_KEYS};
 use ids_core::config::AnomalyConfig;
 use ids_core::{Alert, AlertSource, DetectionKind, Severity};
-use ids_net::{FlowUpdate, Packet};
+use ids_net::names::NameCache;
+use ids_net::{FlowUpdate, Packet, Transport};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -140,6 +145,91 @@ impl Baseline {
     }
 }
 
+/// What a host sent to one peer, or on one port, within a bucket.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+struct Traffic {
+    flows: u64,
+    packets: u64,
+    bytes: u64,
+}
+
+impl Traffic {
+    /// The share of `m` this traffic makes up. The fan-out metrics are made
+    /// of new connections.
+    fn part_of(&self, m: Metric) -> u64 {
+        match m {
+            Metric::BytesOut => self.bytes,
+            Metric::PacketsOut => self.packets,
+            Metric::FlowsOut | Metric::DistinctDsts | Metric::DistinctPorts => self.flows,
+        }
+    }
+}
+
+/// The service a packet belongs to: the server's port, whichever side sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct Service {
+    transport: Transport,
+    port: u16,
+    /// The profiled host is the server.
+    local: bool,
+}
+
+impl Service {
+    fn of(pkt: &Packet, flow: &FlowUpdate) -> Self {
+        let port = if flow.to_server { pkt.dst_port } else { pkt.src_port };
+        Service { transport: pkt.transport, port, local: !flow.to_server }
+    }
+
+    /// `443/tcp`, or just `icmp`.
+    fn label(&self) -> String {
+        match self.port {
+            0 => self.transport.to_string(),
+            port => format!("{port}/{}", self.transport),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct TopPeer {
+    ip: IpAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(flatten)]
+    traffic: Traffic,
+}
+
+#[derive(Serialize)]
+struct TopPort {
+    port: String,
+    /// `remote`: the host is the client; `local`: it is the server.
+    side: &'static str,
+    #[serde(flatten)]
+    traffic: Traffic,
+}
+
+/// Peers and ports listed in an alert.
+const TOP: usize = 5;
+/// Peers, and ports, tallied per host. The least busy are dropped first.
+const MAX_TALLY: usize = 4096;
+
+fn tally<K: Hash + Eq>(map: &mut HashMap<K, Traffic>, key: K, bytes: u64, new_flow: bool) {
+    if map.len() >= MAX_TALLY && !map.contains_key(&key) {
+        make_room(map, MAX_TALLY, |t| t.packets as f64);
+    }
+    let t = map.entry(key).or_default();
+    t.flows += u64::from(new_flow);
+    t.packets += 1;
+    t.bytes += bytes;
+}
+
+/// The entries that contribute most to `m`, busiest first.
+fn top<K: Copy + Ord>(map: &HashMap<K, Traffic>, m: Metric) -> Vec<(K, Traffic)> {
+    let mut all: Vec<_> = map.iter().map(|(k, t)| (*k, *t)).filter(|(_, t)| t.part_of(m) > 0).collect();
+    all.sort_unstable_by_key(|(k, t)| (std::cmp::Reverse(t.part_of(m)), *k));
+    all.truncate(TOP);
+    all
+}
+
 #[derive(Default)]
 struct Bucket {
     bytes: u64,
@@ -147,6 +237,8 @@ struct Bucket {
     flows: u64,
     dsts: HashSet<IpAddr>,
     ports: HashSet<u16>,
+    peers: HashMap<IpAddr, Traffic>,
+    services: HashMap<Service, Traffic>,
 }
 
 impl Bucket {
@@ -158,6 +250,31 @@ impl Bucket {
             Metric::DistinctDsts => self.dsts.len() as f64,
             Metric::DistinctPorts => self.ports.len() as f64,
         }
+    }
+
+    /// Adds the busiest peers and ports to an alert about `host`.
+    fn explain(&self, alert: Alert, host: IpAddr, m: Metric, names: &NameCache, now: f64) -> Alert {
+        let total = Traffic { flows: self.flows, packets: self.packets, bytes: self.bytes }.part_of(m);
+        let percent = |t: &Traffic| t.part_of(m) as f64 * 100.0 / total.max(1) as f64;
+        let peers: Vec<TopPeer> = top(&self.peers, m)
+            .into_iter()
+            .map(|(ip, traffic)| TopPeer { ip, name: names.lookup(host, ip, now).map(str::to_string), traffic })
+            .collect();
+        let services = top(&self.services, m);
+        let mut text = alert.description.clone().unwrap_or_default();
+        if let Some(p) = peers.first() {
+            let name = p.name.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
+            text += &format!("; top peer {}{name} {:.0}%", p.ip, percent(&p.traffic));
+        }
+        if let Some((s, t)) = services.first() {
+            let local = if s.local { "local " } else { "" };
+            text += &format!("; top port {local}{} {:.0}%", s.label(), percent(t));
+        }
+        let ports: Vec<TopPort> = services
+            .iter()
+            .map(|(s, t)| TopPort { port: s.label(), side: if s.local { "local" } else { "remote" }, traffic: *t })
+            .collect();
+        alert.description(text).detail("top_peers", peers).detail("top_ports", ports)
     }
 }
 
@@ -215,16 +332,16 @@ impl AnomalyDetector {
         Ok(())
     }
 
-    pub fn on_packet(&mut self, pkt: &Packet, flow: &FlowUpdate, out: &mut Vec<Alert>) {
+    pub fn on_packet(&mut self, pkt: &Packet, flow: &FlowUpdate, names: &NameCache, out: &mut Vec<Alert>) {
         let bucket_secs = self.cfg.bucket_secs.max(1) as i64;
         let idx = pkt.ts.as_second().div_euclid(bucket_secs);
         match self.current {
             None => self.current = Some(idx),
             Some(cur) if idx > cur => {
                 // Close the finished bucket, plus idle buckets in between (bounded).
-                self.close_bucket(cur, out);
+                self.close_bucket(cur, names, out);
                 for empty in (cur + 1..idx).take(60) {
-                    self.close_bucket(empty, out);
+                    self.close_bucket(empty, names, out);
                 }
                 self.current = Some(idx);
             }
@@ -239,7 +356,10 @@ impl AnomalyDetector {
         let b = self.buckets.entry(pkt.src_ip).or_default();
         b.bytes += pkt.wire_len as u64;
         b.packets += 1;
-        if flow.is_new && flow.to_server {
+        let opens = flow.is_new && flow.to_server;
+        tally(&mut b.peers, pkt.dst_ip, pkt.wire_len as u64, opens);
+        tally(&mut b.services, Service::of(pkt, flow), pkt.wire_len as u64, opens);
+        if opens {
             b.flows += 1;
             if b.dsts.len() < MAX_KEYS {
                 b.dsts.insert(pkt.dst_ip);
@@ -252,17 +372,18 @@ impl AnomalyDetector {
 
     /// Hosts and peers held in memory, for monitoring.
     pub fn tracked(&self) -> usize {
-        self.baseline.hosts.len() + self.buckets.values().map(|b| b.dsts.len()).sum::<usize>() + self.cooldown.len()
+        let bucket = |b: &Bucket| b.dsts.len() + b.peers.len() + b.services.len();
+        self.baseline.hosts.len() + self.buckets.values().map(bucket).sum::<usize>() + self.cooldown.len()
     }
 
     /// Closes the in-progress bucket (end of a capture).
-    pub fn flush(&mut self, out: &mut Vec<Alert>) {
+    pub fn flush(&mut self, names: &NameCache, out: &mut Vec<Alert>) {
         if let Some(cur) = self.current.take() {
-            self.close_bucket(cur, out);
+            self.close_bucket(cur, names, out);
         }
     }
 
-    fn close_bucket(&mut self, idx: i64, out: &mut Vec<Alert>) {
+    fn close_bucket(&mut self, idx: i64, names: &NameCache, out: &mut Vec<Alert>) {
         let bucket_secs = self.cfg.bucket_secs.max(1) as i64;
         let end_ts = jiff::Timestamp::from_second((idx + 1) * bucket_secs).unwrap_or_else(|_| jiff::Timestamp::now());
         let now = (idx + 1) as f64 * bucket_secs as f64;
@@ -295,33 +416,32 @@ impl AnomalyDetector {
                         anomalous = true;
                         if !self.cfg.learn_only && self.cooldown.ready(&(host, m), now) {
                             let sev = if z >= self.cfg.z_threshold * 3.0 { Severity::High } else { Severity::Medium };
-                            out.push(
-                                Alert::new(
-                                    AlertSource::Network,
-                                    DetectionKind::Anomaly,
-                                    sev,
-                                    m.rule_id(),
-                                    format!("Anomalous {}", m.label()),
-                                )
-                                .at(end_ts)
-                                .src(host, None)
-                                .tags(["anomaly", m.name()])
-                                .description(format!(
-                                    "{host} {} = {} in {}s (baseline {:.0} ± {:.0}, z = {:.1})",
-                                    m.name(),
-                                    x,
-                                    bucket_secs,
-                                    e.mean,
-                                    e.std(),
-                                    z
-                                ))
-                                .detail("metric", m.name())
-                                .detail("value", x)
-                                .detail("baseline_mean", (e.mean * 10.0).round() / 10.0)
-                                .detail("baseline_std", (e.std() * 10.0).round() / 10.0)
-                                .detail("z_score", (z * 10.0).round() / 10.0)
-                                .detail("bucket_secs", bucket_secs),
-                            );
+                            let alert = Alert::new(
+                                AlertSource::Network,
+                                DetectionKind::Anomaly,
+                                sev,
+                                m.rule_id(),
+                                format!("Anomalous {}", m.label()),
+                            )
+                            .at(end_ts)
+                            .src(host, None)
+                            .tags(["anomaly", m.name()])
+                            .description(format!(
+                                "{host} {} = {} in {}s (baseline {:.0} ± {:.0}, z = {:.1})",
+                                m.name(),
+                                x,
+                                bucket_secs,
+                                e.mean,
+                                e.std(),
+                                z
+                            ))
+                            .detail("metric", m.name())
+                            .detail("value", x)
+                            .detail("baseline_mean", (e.mean * 10.0).round() / 10.0)
+                            .detail("baseline_std", (e.std() * 10.0).round() / 10.0)
+                            .detail("z_score", (z * 10.0).round() / 10.0)
+                            .detail("bucket_secs", bucket_secs);
+                            out.push(bucket.explain(alert, host, m, names, now));
                         }
                     }
                 }
@@ -354,7 +474,7 @@ mod tests {
         let mut out = Vec::new();
         let mut feed = |p: Packet, out: &mut Vec<Alert>| {
             let u = flows.update(&p);
-            det.on_packet(&p, &u, out);
+            det.on_packet(&p, &u, &NameCache::new(), out);
         };
         for m in 0..minutes {
             for i in 0..5u16 {
@@ -414,6 +534,97 @@ mod tests {
         // Mismatched bucket size is rejected.
         let bad = AnomalyConfig { baseline_path: Some(path), bucket_secs: 30, ..cfg() };
         assert!(AnomalyDetector::new(bad, &vars()).is_err());
+    }
+
+    /// Closes a bucket of `pkts` for a host known to be quiet.
+    fn spike(names: &NameCache, pkts: Vec<Packet>) -> Vec<Alert> {
+        let mut det = AnomalyDetector::new(cfg(), &vars()).unwrap();
+        simulate(&mut det, 30, 0);
+        let (mut flows, mut out) = (FlowTable::new(60.0, 100_000), Vec::new());
+        for p in pkts {
+            let u = flows.update(&p);
+            det.on_packet(&p, &u, names, &mut out);
+        }
+        det.flush(names, &mut out);
+        out
+    }
+
+    fn find<'a>(alerts: &'a [Alert], id: &str) -> &'a Alert {
+        alerts.iter().find(|a| a.rule_id == id).unwrap_or_else(|| panic!("no {id} in {alerts:#?}"))
+    }
+
+    #[test]
+    fn alerts_name_the_busiest_peers_and_ports() {
+        let t = 40.0 * 60.0;
+        let mut names = NameCache::new();
+        let query = ids_net::dns::build_query(1, "backup.example", 1);
+        let answer = ids_net::dns::build_response(&query, None, &["198.51.100.7".parse().unwrap()], 60);
+        let mut dns = tcp("10.0.0.2", 53, "10.0.0.27", 40_000, 0, t);
+        dns.app = ids_net::AppLayer::Dns(ids_net::dns::parse(&answer).unwrap());
+        names.on_packet(&dns);
+
+        // 300 connections to as many hosts, and one large upload.
+        let mut pkts: Vec<_> = (0..300u16)
+            .map(|i| {
+                let port = if i < 200 { 443 } else { 6881 };
+                tcp("10.0.0.27", 1000 + i, &format!("203.0.{}.{}", i / 200, i % 200), port, TcpFlags::SYN, t)
+            })
+            .collect();
+        for _ in 0..3000 {
+            let p = tcp("10.0.0.27", 50_000, "198.51.100.7", 22, TcpFlags::ACK, t + 1.0);
+            pkts.push(Packet { wire_len: 1500, ..p });
+        }
+        let alerts = spike(&names, pkts);
+
+        let fanout = find(&alerts, "ANOM-FANOUT-HOSTS");
+        let ports = &fanout.details["top_ports"];
+        assert_eq!(ports[0]["port"], "443/tcp");
+        assert_eq!(ports[0]["flows"], 200);
+        assert_eq!(ports[1]["port"], "6881/tcp");
+        assert_eq!(fanout.details["top_peers"].as_array().unwrap().len(), TOP);
+
+        let bytes = find(&alerts, "ANOM-BYTES-OUT");
+        let peer = &bytes.details["top_peers"][0];
+        assert_eq!(peer["ip"], "198.51.100.7");
+        assert_eq!(peer["name"], "backup.example");
+        assert_eq!(peer["bytes"], 4_500_000);
+        let text = bytes.description.as_ref().unwrap();
+        assert!(text.contains("top peer 198.51.100.7 (backup.example) 100%; top port 22/tcp 100%"), "{text}");
+    }
+
+    #[test]
+    fn a_server_is_described_by_its_own_port() {
+        let t = 40.0 * 60.0;
+        let mut pkts = Vec::new();
+        for i in 0..200u16 {
+            let client = format!("203.0.113.{i}");
+            pkts.push(tcp(&client, 30_000 + i, "10.0.0.27", 443, TcpFlags::SYN, t));
+            for _ in 0..20 {
+                let p = tcp("10.0.0.27", 443, &client, 30_000 + i, TcpFlags::ACK, t + 1.0);
+                pkts.push(Packet { wire_len: 1500, ..p });
+            }
+        }
+        let alerts = spike(&NameCache::new(), pkts);
+        let a = find(&alerts, "ANOM-BYTES-OUT");
+        assert_eq!(a.details["top_ports"].as_array().unwrap().len(), 1, "one service, not 200 client ports");
+        assert_eq!(a.details["top_ports"][0]["port"], "443/tcp");
+        assert_eq!(a.details["top_ports"][0]["side"], "local");
+        assert!(a.description.as_ref().unwrap().contains("top port local 443/tcp 100%"));
+    }
+
+    #[test]
+    fn a_full_tally_keeps_the_busiest() {
+        let mut map = HashMap::new();
+        for _ in 0..50 {
+            tally(&mut map, 0u32, 100, false);
+        }
+        for i in 1..=3 * MAX_TALLY as u32 {
+            tally(&mut map, i, 100, true);
+            assert!(map.len() <= MAX_TALLY);
+        }
+        assert_eq!(top(&map, Metric::BytesOut)[0].0, 0);
+        // It opened no connections, so it has no part in a connection spike.
+        assert!(top(&map, Metric::FlowsOut).iter().all(|(k, _)| *k != 0));
     }
 
     #[test]

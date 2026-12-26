@@ -25,6 +25,8 @@ use ids_net::{FlowUpdate, Packet};
 pub trait NetDetector: Send {
     fn name(&self) -> &'static str;
     fn on_packet(&mut self, pkt: &Packet, flow: &FlowUpdate, out: &mut Vec<Alert>);
+    /// Raises what is still waiting for more packets (the traffic ended).
+    fn flush(&mut self, _out: &mut Vec<Alert>) {}
     /// Periodic cleanup of expired state (called with packet time).
     fn gc(&mut self, _now: f64) {}
     /// Entries held in memory, for monitoring.
@@ -78,6 +80,7 @@ pub(crate) mod testutil {
             let u: FlowUpdate = flows.update(p);
             det.on_packet(p, &u, &mut out);
         }
+        det.flush(&mut out);
         out
     }
 }

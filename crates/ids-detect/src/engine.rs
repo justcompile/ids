@@ -332,7 +332,7 @@ impl Engine {
         // Anomaly.
         if let Some(an) = &mut self.anomaly {
             let before = out.len();
-            an.on_packet(pkt, &flow, out);
+            an.on_packet(pkt, &flow, &self.names, out);
             settle(&self.suppress, &mut self.stats, "anomaly", before, out);
         }
 
@@ -343,14 +343,18 @@ impl Engine {
             }
         }
         self.maybe_gc(now);
-        // Name the destination from the source's DNS lookups.
-        for a in &mut out[start..] {
+        self.name_destinations(&mut out[start..], now);
+        self.stats.dns_names = self.names.len();
+        self.stats.alerts += (out.len() - start) as u64;
+    }
+
+    /// Names each alert's destination from the source's DNS lookups.
+    fn name_destinations(&self, alerts: &mut [Alert], now: f64) {
+        for a in alerts {
             if let (None, Some(src), Some(dst)) = (&a.dst_name, a.src_ip, a.dst_ip) {
                 a.dst_name = self.names.lookup(src, dst, now).map(str::to_string);
             }
         }
-        self.stats.dns_names = self.names.len();
-        self.stats.alerts += (out.len() - start) as u64;
     }
 
     pub fn process_host_event(&mut self, ev: &HostEvent, out: &mut Vec<Alert>) {
@@ -394,12 +398,19 @@ impl Engine {
 
     /// Finishes in-progress aggregation (call at the end of a capture file).
     pub fn flush(&mut self, out: &mut Vec<Alert>) {
+        let start = out.len();
+        for det in &mut self.net {
+            let before = out.len();
+            det.flush(out);
+            settle(&self.suppress, &mut self.stats, det.name(), before, out);
+        }
         if let Some(an) = &mut self.anomaly {
             let before = out.len();
-            an.flush(out);
+            an.flush(&self.names, out);
             settle(&self.suppress, &mut self.stats, "anomaly", before, out);
-            self.stats.alerts += (out.len() - before) as u64;
         }
+        self.name_destinations(&mut out[start..], self.last_ts);
+        self.stats.alerts += (out.len() - start) as u64;
     }
 
     fn maybe_gc(&mut self, now: f64) {
