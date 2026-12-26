@@ -415,6 +415,51 @@ fn suppressions_silence_only_what_they_name() {
     assert_eq!(snap.alerts_by_detector.values().sum::<u64>() as usize, got.len());
 }
 
+#[test]
+fn a_sweep_at_the_end_of_a_capture_is_reported() {
+    let run = |toml: &str| {
+        let cfg = toml::from_str::<ids_core::Config>(toml).unwrap().detect;
+        let mut engine = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).unwrap();
+        let packet = |src: &str, dst: &str, transport, dst_port, app, t: f64| Packet {
+            ts: ids_core::util::secs_to_ts(1_767_225_600.0 + t),
+            src_ip: src.parse().unwrap(),
+            dst_ip: dst.parse().unwrap(),
+            transport,
+            src_port: 53,
+            dst_port,
+            tcp_flags: TcpFlags(TcpFlags::SYN),
+            tcp_seq: 0,
+            ttl: 64,
+            wire_len: 60,
+            payload: vec![],
+            payload_missing: 0,
+            app,
+        };
+        // The sweep reaches its threshold on a host that was looked up.
+        let query = ids_net::dns::build_query(1, "files.example", 1);
+        let answer = ids_net::dns::build_response(&query, None, &["10.0.1.25".parse().unwrap()], 60);
+        let dns = AppLayer::Dns(ids_net::dns::parse(&answer).unwrap());
+        let mut out = Vec::new();
+        engine.process_packet(&packet("10.0.0.2", "10.0.0.66", Transport::Udp, 40_000, dns, 0.0), &mut out);
+        for i in 1..=30 {
+            let dst = format!("10.0.1.{i}");
+            let syn = packet("10.0.0.66", &dst, Transport::Tcp, 8445, AppLayer::None, 1.0 + f64::from(i) * 0.001);
+            engine.process_packet(&syn, &mut out);
+        }
+        assert!(out.is_empty(), "{out:#?}");
+        engine.flush(&mut out);
+        (out, engine.snapshot())
+    };
+    let (alerts, snap) = run("");
+    assert_eq!(alerts.len(), 1, "{alerts:#?}");
+    assert_eq!(alerts[0].rule_id, "BHV-HOSTSWEEP");
+    assert_eq!(alerts[0].dst_name.as_deref(), Some("files.example"));
+    assert_eq!((snap.alerts, snap.alerts_by_detector["portscan"]), (1, 1));
+    let (alerts, snap) = run("[[detect.suppress]]\nrules = [\"BHV-HOSTSWEEP\"]\n");
+    assert!(alerts.is_empty());
+    assert_eq!((snap.alerts, snap.suppressed), (0, 1));
+}
+
 fn failed_login(src: &str, t: f64) -> ids_core::HostEvent {
     ids_core::HostEvent::Auth {
         ts: ids_core::util::secs_to_ts(t),
