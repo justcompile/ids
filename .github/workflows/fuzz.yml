@@ -1,36 +1,43 @@
 name: Fuzz
 
 # Throws random and mutated input at every parser that reads untrusted bytes.
-# Short runs catch regressions in a change; the weekly run searches longer.
+#
+# Pull requests and pushes to main only check that the targets build and
+# that every seed still runs cleanly: a minute of fuzzing rarely finds
+# anything, and made this the slowest check. The real search runs nightly,
+# every target in parallel, and keeps what it discovers in the Actions cache
+# so each night continues from the last.
 on:
   push:
     branches: [main]
-    paths: ["crates/**", "fuzz/**", "rules/**", Cargo.lock, .github/workflows/fuzz.yml]
+    paths: ["crates/**", "fuzz/**", "rules/**", Cargo.lock, Makefile, .github/workflows/fuzz.yml]
   pull_request:
-    paths: ["crates/**", "fuzz/**", "rules/**", Cargo.lock, .github/workflows/fuzz.yml]
+    paths: ["crates/**", "fuzz/**", "rules/**", Cargo.lock, Makefile, .github/workflows/fuzz.yml]
   schedule:
-    - cron: "41 3 * * 0" # Sundays 03:41 UTC
+    - cron: "41 3 * * *" # nightly, 03:41 UTC
   workflow_dispatch:
     inputs:
       seconds:
         description: Seconds per target
-        default: "300"
+        default: "600"
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  fuzz:
+  # Keeps the name "Fuzz", which branch rules may require.
+  check:
     name: Fuzz
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@nightly
@@ -40,6 +47,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
+          shared-key: fuzz
       - name: Build
         shell: bash # -eo pipefail, so a failing build is not hidden by tee
         env:
@@ -54,13 +62,80 @@ jobs:
             echo "::error title=Fuzz build failed::${msg:-no error lines; see the log}"
             exit 1
           fi
-      - name: Run every target
-        run: make fuzz-all FUZZ_SECS="$SECS"
-        env:
-          SECS: ${{ inputs.seconds || (github.event_name == 'schedule' && '600') || '60' }}
+      - name: Run every seed
+        run: make fuzz-check
       - name: Keep crashing inputs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: fuzz-artifacts
+          path: fuzz/artifacts/
+
+  targets:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: list
+        run: echo "list=$(make -s fuzz-list | jq -Rc 'split(" ")')" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    needs: targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+          shared-key: fuzz
+      - name: Build
+        shell: bash # -eo pipefail, so a failing build is not hidden by tee
+        env:
+          CARGO_TERM_COLOR: never # plain text, so errors can be found below
+        # Versions and compiler errors are repeated as annotations, which show
+        # on the run's summary page without opening the log.
+        run: |
+          echo "::notice title=Toolchain::$(rustc +nightly -V) / $(cargo fuzz --version) / $(uname -m)"
+          if ! make fuzz-build 2>&1 | tee build.log; then
+            grep -E -B2 -A25 '^error' build.log > errors.txt || true
+            msg=$(head -n 80 errors.txt | sed -e 's/%/%25/g' | awk 'BEGIN{ORS="%0A"} {print}')
+            echo "::error title=Fuzz build failed::${msg:-no error lines; see the log}"
+            exit 1
+          fi
+      # Inputs found by earlier runs. Each run saves a new entry; GitHub drops
+      # entries unused for 7 days, so a nightly run keeps the latest alive.
+      - name: Restore the corpus
+        uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        run: make fuzz TARGET="${{ matrix.target }}" FUZZ_SECS="$SECS"
+        env:
+          SECS: ${{ inputs.seconds || '600' }}
+      # Also after a crash: what was found up to it is still worth keeping.
+      - name: Save the corpus
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - name: Keep crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/

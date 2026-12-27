@@ -326,7 +326,7 @@ The included libpcap does not get the distribution's security updates; its versi
 | Workflow | Runs on | What it does |
 |---|---|---|
 | `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, a build plus smoke test without libpcap, and the Linux release build run on every supported distribution (x86_64 and arm64) |
-| `fuzz.yml` | changes to `crates/`, `fuzz/` or `rules/`, Sundays | Every fuzz target for 1 minute (10 on Sundays); crashing inputs are uploaded as an artifact |
+| `fuzz.yml` | changes to `crates/`, `fuzz/` or `rules/`; nightly | On changes, builds every fuzz target and runs it over its seeds (`make fuzz-check`). Nightly, fuzzes every target for 10 minutes in parallel, continuing from the inputs earlier nights found (kept in the Actions cache). Crashing inputs are uploaded as an artifact |
 | `security.yml` | dependency changes, Mondays | `cargo audit` against the RustSec advisory database |
 | `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64, Linux arm64 and macOS arm64 archives with checksums, publishes a GitHub release |
 
@@ -355,6 +355,7 @@ Everything that reads bytes from the network or a capture file has a [`cargo-fuz
 rustup toolchain install nightly && cargo install cargo-fuzz
 make fuzz TARGET=tls FUZZ_SECS=300   # one target
 make fuzz-all                        # every target, 60 s each
+make fuzz-check                      # every target over its seeds once, as CI does on PRs
 ```
 
 A crash leaves the input in `fuzz/artifacts/<target>/`. Reproduce it with `cd fuzz && cargo +nightly fuzz run --target $(rustc -vV | sed -n 's/^host: //p') <target> <file>`, then add it as a unit test next to the parser before fixing.
