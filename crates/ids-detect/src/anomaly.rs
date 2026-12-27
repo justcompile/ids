@@ -138,9 +138,7 @@ impl Baseline {
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(tmp, path)?;
+        ids_core::util::write_private(path, &serde_json::to_vec_pretty(self)?)?;
         Ok(())
     }
 }

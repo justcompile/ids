@@ -1,0 +1,48 @@
+# Dashboard and collector: receives alerts from sensors and agents
+# ([forward] in their config) and serves the dashboard on server.listen.
+[Unit]
+Description=ids dashboard and collector
+Documentation=https://github.com/justcompile/ids
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ids
+Group=ids
+ExecStart=/usr/local/bin/ids --config /etc/ids/ids.toml --rules /etc/ids/rules serve
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=ids/server
+StateDirectoryMode=0700
+WorkingDirectory=%S/ids/server
+UMask=0077
+
+# A port below 1024 in server.listen needs CAP_NET_BIND_SERVICE here.
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,43 @@
+# Host agent: logins, file integrity and processes.
+# Runs as root, to read /etc/shadow, the whole journal and every process,
+# but with the file system read-only and only the capabilities for reading.
+[Unit]
+Description=ids host agent
+Documentation=https://github.com/justcompile/ids
+
+[Service]
+ExecStart=/usr/local/bin/ids --config /etc/ids/ids.toml --rules /etc/ids/rules agent
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+StateDirectory=ids/agent
+StateDirectoryMode=0700
+WorkingDirectory=%S/ids/agent
+UMask=0077
+
+# Read any file, and see every process's executable and command line.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

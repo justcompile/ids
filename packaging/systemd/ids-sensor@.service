@@ -1,0 +1,50 @@
+# Network sensor on one interface: systemctl enable --now ids-sensor@eth0
+# Runs as the unprivileged ids user with only the capture capability.
+[Unit]
+Description=ids network sensor on %i
+Documentation=https://github.com/justcompile/ids
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ids
+Group=ids
+ExecStart=/usr/local/bin/ids --config /etc/ids/ids.toml --rules /etc/ids/rules sensor --interface %i
+# Reloads rules and suppressions.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+# Alerts, baselines and downloaded threat lists, readable by ids only.
+StateDirectory=ids/sensor-%i
+StateDirectoryMode=0700
+WorkingDirectory=%S/ids/sensor-%i
+UMask=0077
+
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

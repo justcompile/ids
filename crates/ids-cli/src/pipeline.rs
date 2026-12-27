@@ -125,6 +125,9 @@ pub fn spawn_engine(
                 if last_stats.elapsed() >= Duration::from_secs(2) {
                     last_stats = Instant::now();
                     on_stats(&engine.snapshot());
+                    // High-severity alerts are written at once; the rest
+                    // within 2 s, so tailers (Filebeat, Vector...) see them.
+                    dispatcher.flush();
                 }
                 if last_save.elapsed() >= Duration::from_secs(300) {
                     last_save = Instant::now();

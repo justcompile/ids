@@ -40,7 +40,7 @@ Left for later:
 
 The order agreed for Linux, and what is already decided:
 
-1. **systemd unit.** Alert logs and baselines are created readable by everyone, and alerts can quote lines from the protected auth log. Use `UMask=0077` or similar and a `StateDirectory`.
+1. ~~**systemd unit.**~~ Done: `packaging/systemd/` (sensor per interface, agent, server), `packaging/install-systemd.sh`, private state directories, and alert logs and baselines created owner-only. Tested on Debian 12 and Rocky 9 (SELinux enforcing).
 2. **eBPF process and connection events**, with `aya`. Supported: Rocky 9 and later (kernel 5.14, the oldest, so test there), Amazon Linux 2023, Debian 12 and later. Not Rocky 8 or Amazon Linux 2. Name the process and the container in network alerts, and fall back to polling. Running programs from `/tmp` for less than 2 s is missed until then.
 3. **Capture on several interfaces.** On container hosts, traffic between containers never reaches `eth0`.
 
@@ -55,7 +55,8 @@ Also open: the collector's list of remote sensors (`ServerState.sensors`) has no
 - [x] **journald reader** (S). Logins from the systemd journal (`journal = "auto"`), so Debian 12 and Amazon Linux 2023, which write no `auth.log` or `secure` by default, are covered.
 - [ ] **eBPF process and connection events** (L). With `aya`: every process start and outgoing connection as it happens, instead of a poll every 2 s, and the process (and container) named on network alerts. Falls back to polling where the kernel does not support it. Test on Rocky 9's kernel (5.14), the oldest supported.
 - [ ] **Capture on several interfaces** (M). On a container host, traffic between containers never reaches `eth0`.
-- [ ] **systemd unit and packages** (M). Units for the sensor, agent and server, a Dockerfile (sensor with `--net=host`), and distribution packages.
+- [x] **systemd units** (S). `ids-sensor@IFACE`, `ids-agent` and `ids-server` in `packaging/systemd/`, hardened (`systemd-analyze security` 1.5–2.6), installed by `packaging/install-systemd.sh`.
+- [ ] **Packages and a container image** (M). `.deb` and `.rpm` with the units (in `/usr/lib/systemd/system`, the binary in `/usr/bin`), and a Dockerfile (sensor with `--net=host`).
 - [ ] **eBPF file events** (M). Immediate file integrity events that name the process, keeping the scan as a periodic reconciliation. Replaces inotify where available.
 
 ## 2. Verify and harden what exists
