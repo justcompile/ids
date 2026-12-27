@@ -19,7 +19,7 @@ FUZZ_CARGO   := cargo +nightly fuzz
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e soak bench fmt fmt-check clippy lint check \
-        rules-check fuzz fuzz-build fuzz-all fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
+        rules-check fuzz fuzz-build fuzz-all fuzz-check fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
         uninstall clean linux linux-test
 
 help: ## Show this help
@@ -98,6 +98,12 @@ fuzz-build: ## Build every fuzz target
 
 fuzz-all: ## Fuzz every target for FUZZ_SECS seconds each
 	@for t in $(FUZZ_TARGETS); do $(MAKE) --no-print-directory fuzz TARGET=$$t || exit 1; done
+
+fuzz-check: ## Run every target over its seeds once, without new inputs (seconds)
+	@for t in $(FUZZ_TARGETS); do \
+		echo "== $$t"; \
+		(cd fuzz && $(FUZZ_CARGO) run --target $(FUZZ_TRIPLE) $$t seeds/$$t -- -runs=0 -max_len=16384) || exit 1; \
+	done
 
 fuzz-list: ## List the fuzz targets
 	@echo $(FUZZ_TARGETS)
