@@ -5,7 +5,7 @@ use crate::alert::{Alert, Severity};
 use crossbeam_channel::{bounded, Receiver, RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufWriter, IsTerminal, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,10 +111,7 @@ pub struct JsonLinesSink {
 
 impl JsonLinesSink {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = crate::util::open_private_append(path)?;
         Ok(JsonLinesSink { writer: Mutex::new(BufWriter::new(file)) })
     }
 }

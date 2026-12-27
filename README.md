@@ -76,7 +76,7 @@ The agent watches the following:
 
 - **File integrity:** SHA-256, mode and ownership of `/etc/passwd`, `/etc/sudoers`, `~/.ssh`, and similar files. As root on Linux, `~/` covers every account's home directory. On its first run it records a silent baseline.
 - **Persistence locations:** LaunchAgents and LaunchDaemons on macOS; cron, systemd units and `rc.local` on Linux.
-- **Authentication logs:** on Linux with systemd, the journal (`journalctl`), so it works on systems that write no log files, such as a default Debian 12 or Amazon Linux 2023. A login counts only when the journal shows it came from sshd, sudo or su running as root: anyone can write a fake sshd line with `logger`. Without systemd, or with `journal = false` in `[agent.logs]`, it follows `/var/log/auth.log` or `/var/log/secure`. If there is neither, it warns that logins are not monitored. On macOS it reads `log stream` for sshd, sudo, su and Screen Sharing.
+- **Authentication logs:** on Linux with systemd, the journal (`journalctl`), so it works on systems that write no log files, such as a default Debian 12 or Amazon Linux 2023. A login counts only when the journal shows it came from the real sshd (running as root), sudo or su (their executable in `/usr/bin` or similar): anyone can write a fake sshd line with `logger`. Without systemd, or with `journal = false` in `[agent.logs]`, it follows `/var/log/auth.log` or `/var/log/secure`. If there is neither, it warns that logins are not monitored. On macOS it reads `log stream` for sshd, sudo, su and Screen Sharing.
 - **New processes:** command lines are checked against host rules such as reverse shells, download-and-execute, and disabling security controls.
 
 ### All in one process
@@ -99,6 +99,31 @@ sudo IDS_TOKEN=... ids agent --forward http://collector:8080
 ```
 
 Forwarders send alerts in batches and a heartbeat with engine statistics every 10 s. While the collector is unreachable they buffer up to 10,000 alerts and retry with back-off. `https://` URLs work as well.
+
+### As systemd services (Linux)
+
+```sh
+make linux                                        # or download a release binary
+sudo packaging/install-systemd.sh target/linux/ids
+sudoedit /etc/ids/ids.toml                        # HOME_NET at least
+sudo systemctl enable --now ids-sensor@eth0       # one per interface
+sudo systemctl enable --now ids-agent
+sudo systemctl enable --now ids-server            # dashboard and collector
+```
+
+The script installs the binary in `/usr/local/bin` (a second argument changes the prefix). It also installs the rules in `/etc/ids/rules`, and `/etc/ids/ids.toml` if there is none (mode `0640`, group `ids`, because it may hold tokens). Finally it creates an `ids` system user and installs the three units. Running it again upgrades the binary, units and shipped rules; your own rule files and config are kept.
+
+| Unit | Runs as | Can |
+|---|---|---|
+| `ids-sensor@IFACE` | `ids` | capture packets (`CAP_NET_RAW`), nothing else |
+| `ids-agent` | root | read every file and process (`CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`); the file system is read-only to it |
+| `ids-server` | `ids` | listen on `server.listen` (a port below 1024 needs `CAP_NET_BIND_SERVICE` added) |
+
+- **Where things are kept:** each unit keeps its alerts, baselines and downloaded threat lists in its own `/var/lib/ids/<unit>/` (`sensor-eth0`, `agent`, `server`), readable by its user only. Alerts are also in the journal: `journalctl -u ids-agent`.
+- **Hardening:** `ProtectSystem=strict`, a system-call filter, no new privileges. `systemd-analyze security` rates each unit "OK" (1.5 to 2.6), and they run under SELinux on Rocky 9 without denials.
+- **Changes:** `systemctl reload` applies rule and suppression changes; other config changes need `systemctl restart`.
+
+Whichever way ids runs, it creates its alert log and baselines readable by their owner only, because alerts quote log lines and the file-integrity baseline lists the system's sensitive files. An existing file keeps its permissions, for example if a log shipper was given access.
 
 ## Rules
 

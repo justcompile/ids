@@ -69,8 +69,63 @@ pub fn printable_excerpt(data: &[u8], max: usize) -> String {
     data.iter().take(max).map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect()
 }
 
+/// Opens `path` for appending, creating it (and its directory) readable by
+/// its owner only: alerts quote log lines and name hosts. A file that exists
+/// keeps its permissions, which may be wider on purpose (for a log shipper).
+pub fn open_private_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Replaces `path` with `data` in one step (through a temporary file),
+/// readable by its owner only.
+pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut f = options.open(&tmp)?;
+    // A temporary file left by an older version may be wider.
+    #[cfg(unix)]
+    f.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let log = dir.path().join("sub/alerts.jsonl");
+        drop(open_private_append(&log).unwrap());
+        assert_eq!(mode(&log), 0o600);
+        let base = dir.path().join("baseline.json");
+        std::fs::write(base.with_extension("tmp"), "old").unwrap(); // 0644, left behind
+        write_private(&base, b"{}").unwrap();
+        assert_eq!((mode(&base), std::fs::read(&base).unwrap()), (0o600, b"{}".to_vec()));
+        // An existing log keeps the permissions someone gave it.
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o640)).unwrap();
+        drop(open_private_append(&log).unwrap());
+        assert_eq!(mode(&log), 0o640);
+    }
+
     use super::*;
 
     #[test]

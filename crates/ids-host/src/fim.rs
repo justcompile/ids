@@ -286,14 +286,9 @@ impl FimScanner {
     }
 
     fn save(&self) -> anyhow::Result<()> {
-        let path = &self.cfg.baseline;
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension("tmp");
+        // Paths and hashes of the system's most sensitive files.
         let body = BaselineFile { version: 1, files: self.baseline.clone() };
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&body)?)?;
-        std::fs::rename(&tmp, path)?;
+        ids_core::util::write_private(&self.cfg.baseline, &serde_json::to_vec_pretty(&body)?)?;
         Ok(())
     }
 }

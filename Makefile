@@ -19,7 +19,7 @@ FUZZ_CARGO   := cargo +nightly fuzz
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e soak bench fmt fmt-check clippy lint check \
-        rules-check fuzz fuzz-build fuzz-all fuzz-check fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install \
+        rules-check fuzz fuzz-build fuzz-all fuzz-check fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install install-systemd \
         uninstall clean linux linux-test
 
 help: ## Show this help
@@ -138,6 +138,9 @@ interfaces: $(BIN) ## List capture interfaces
 install: $(BIN) ## Install the binary (PREFIX=/usr/local)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/ids
+
+install-systemd: $(BIN) ## Install binary, rules, config and systemd units (Linux, as root)
+	packaging/install-systemd.sh $(BIN) $(PREFIX)
 
 uninstall: ## Remove the installed binary
 	rm -f $(DESTDIR)$(PREFIX)/bin/ids

@@ -1,0 +1,2 @@
+# The unprivileged user the sensor and server run as.
+u ids - "ids intrusion detection" /var/lib/ids
