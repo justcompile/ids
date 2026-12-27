@@ -42,7 +42,7 @@ fuzz_target!(|data: &[u8]| {
             3 => LinkType::LinuxSll,
             4 => LinkType::LinuxSll2,
             _ => {
-                for mut ev in ids_host::logs::line_events("auth", &String::from_utf8_lossy(body)) {
+                for mut ev in ids_host::logs::LogParser::default().events("auth", &String::from_utf8_lossy(body)) {
                     // Packet time, not the wall clock, so runs are reproducible.
                     if let HostEvent::Auth { ts: t, .. } | HostEvent::LogLine { ts: t, .. } = &mut ev {
                         *t = ts;

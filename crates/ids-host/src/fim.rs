@@ -55,6 +55,33 @@ fn unix_meta(m: &Metadata) -> (u32, u32, u32, i64, i64) {
     (0, 0, 0, mtime, mtime)
 }
 
+/// Every account's home directory when running as root on Linux, where the
+/// agent looks after the whole machine. Read for each scan, so new accounts
+/// are covered. (`/etc/passwd` does not list the people who use a Mac.)
+fn homes() -> Vec<PathBuf> {
+    #[cfg(target_os = "linux")]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return passwd_homes(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
+    }
+    Vec::new()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn passwd_homes(passwd: &str) -> Vec<PathBuf> {
+    let home = |line: &str| line.split(':').nth(5).filter(|h| h.starts_with('/')).map(PathBuf::from);
+    let homes: std::collections::BTreeSet<_> = passwd.lines().filter_map(home).collect();
+    homes.into_iter().collect()
+}
+
+/// `~/x` for each of `homes`, or for the current user if there are none.
+fn expand_homes(p: &Path, homes: &[PathBuf]) -> Vec<PathBuf> {
+    match p.strip_prefix("~") {
+        Ok(rest) if !homes.is_empty() => homes.iter().map(|h| h.join(rest)).collect(),
+        _ => vec![expand_home(p)],
+    }
+}
+
 fn hash_file(path: &Path) -> std::io::Result<String> {
     let mut f = File::open(path)?;
     let mut h = Sha256::new();
@@ -94,12 +121,11 @@ impl FimScanner {
     }
 
     fn targets(&self) -> Vec<(PathBuf, &'static str)> {
-        self.cfg
-            .paths
-            .iter()
-            .map(|p| (expand_home(p), "integrity"))
-            .chain(self.cfg.persistence_paths.iter().map(|p| (expand_home(p), "persistence")))
-            .collect()
+        let homes = homes();
+        let expand = |paths: &[PathBuf], category| -> Vec<_> {
+            paths.iter().flat_map(|p| expand_homes(p, &homes)).map(|p| (p, category)).collect()
+        };
+        [expand(&self.cfg.paths, "integrity"), expand(&self.cfg.persistence_paths, "persistence")].concat()
     }
 
     /// Walks all targets and returns the current state.
@@ -346,6 +372,19 @@ mod tests {
         // A new scanner instance picks up the persisted baseline.
         let mut s2 = scanner(d);
         assert!(s2.scan().is_empty());
+    }
+
+    #[test]
+    fn home_paths_cover_every_account() {
+        let homes = passwd_homes(
+            "root:x:0:0:root:/root:/bin/bash\nal:x:1000:1000::/home/al:/bin/bash\n\
+             daemon:x:2:2::/sbin:/sbin/nologin\nbin:x:1:1::/sbin:/sbin/nologin\nbroken\nnohome:x:3:3:::",
+        );
+        assert_eq!(homes, ["/home/al", "/root", "/sbin"].map(PathBuf::from));
+        let keys = expand_homes(Path::new("~/.ssh"), &homes);
+        assert_eq!(keys, ["/home/al/.ssh", "/root/.ssh", "/sbin/.ssh"].map(PathBuf::from));
+        assert_eq!(expand_homes(Path::new("/etc/hosts"), &homes), [PathBuf::from("/etc/hosts")]);
+        assert_eq!(expand_homes(Path::new("~/.ssh"), &[]), [expand_home(Path::new("~/.ssh"))]);
     }
 
     #[test]

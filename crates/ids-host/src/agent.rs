@@ -2,7 +2,7 @@
 //! the engine over a channel.
 
 use crate::fim::FimScanner;
-use crate::logs::{line_events, spawn_command_source, FileTail};
+use crate::logs::{spawn_command_source, FileTail, LogParser};
 use crate::process::ProcessMonitor;
 use crossbeam_channel::{unbounded, Sender};
 use ids_core::config::{expand_home, AgentConfig};
@@ -85,14 +85,14 @@ impl HostAgent {
             let (tx, stop) = (tx.clone(), stop.clone());
             drop(line_tx);
             handles.push(std::thread::Builder::new().name("ids-logs".into()).spawn(move || {
-                let mut lines = Vec::new();
+                let (mut lines, mut parser) = (Vec::new(), LogParser::default());
                 while !stop.load(Ordering::Relaxed) {
                     for t in &mut tails {
                         lines.clear();
                         t.poll(&mut lines);
                         let source = t.path().display().to_string();
                         for l in &lines {
-                            for ev in line_events(&source, l) {
+                            for ev in parser.events(&source, l) {
                                 if tx.send(ev).is_err() {
                                     return;
                                 }
@@ -100,7 +100,7 @@ impl HostAgent {
                         }
                     }
                     while let Ok((source, l)) = line_rx.try_recv() {
-                        for ev in line_events(&source, &l) {
+                        for ev in parser.events(&source, &l) {
                             if tx.send(ev).is_err() {
                                 return;
                             }

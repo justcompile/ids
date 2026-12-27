@@ -3,6 +3,65 @@
 Roughly in priority order within each section. The `[ ]` items are open; tick them as they land.
 Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 
+## Next up: journald support
+
+- [ ] **Read logins from the systemd journal** (S). A default Debian 12 or Amazon Linux 2023 install has no rsyslog, so there is no `/var/log/auth.log` or `/var/log/secure` and the agent sees no logins at all.
+
+Start from `main` once these are merged (the order does not matter):
+
+- **#32** `build/portable-linux`: one Linux binary (`make linux`, `make linux-test`), and SIGTERM and quiet interfaces no longer stop a clean shutdown. It also reorders section 1 below.
+- **#33** `fix/linux-host-agent`: SSH, `su` and home directory fixes, and `LogParser` in `crates/ids-host/src/logs.rs`, which this builds on.
+
+### Design
+
+- **Follow `journalctl`, do not link libsystemd.** The release build is one binary with no libraries to install, and must stay that way. `spawn_command_source` in `logs.rs` already follows a command, restarts it with back-off and ends its process group on stop.
+- **Command:** `journalctl --follow --lines=0 --output=json SYSLOG_FACILITY=4 SYSLOG_FACILITY=10` (auth and authpriv: what those two files hold). JSON, because the fields starting with `_` are set by journald and cannot be forged by the sender.
+- **Only trust login lines from the real programs.** Any user can run `logger -t sshd "Failed password for root from ..."`. Before a line may become an `Auth` event, require `_UID=0` and that `_COMM` fits the service (`sshd`, `sshd-session`, `sshd-auth`, `sudo`, `su`). Check on a real system which `_UID` each line has: part of sshd runs unprivileged. Other lines stay plain `LogLine` events, for rules such as HOST-2031.
+- **Reuse the patterns.** Rebuild `ident[pid]: message` from `SYSLOG_IDENTIFIER`, `_PID` and `MESSAGE` and give it to `LogParser`, which counts each login process once. `MESSAGE` is an array of bytes when it is not valid UTF-8. Take the time from `__REALTIME_TIMESTAMP` (microseconds); `LogParser` uses the current time today.
+- **Pick the source automatically.** New `[agent.logs]` setting `journal = "auto" | true | false`, default `auto`: the journal if `/run/systemd/system` exists and `journalctl` runs, otherwise `files`. With the journal in use, skip the default auth files, because Rocky has both and every login would count twice. Files the user listed for other purposes must still be followed.
+- **Warn when nothing can be read.** If there is neither a journal nor a readable auth log, say that logins are not monitored. Drop today's warning on Rocky that `/var/log/auth.log` is missing.
+- **Restarts:** starting at the end loses what was logged while the agent was down. `--after-cursor` with the last `__CURSOR` saved next to the FIM baseline would close that. Optional for the first version.
+- Update `config/ids.example.toml`, the README, and the limits it lists.
+
+### Testing it for real
+
+Unit tests with captured JSON lines, then VMs. [Lima](https://lima-vm.io) works well on a Mac (`brew install lima`); containers do not run systemd or sshd. From the repository:
+
+```sh
+limactl start -y --name ids-debian12 --cpus 4 --memory 4 --disk 20 --vm-type vz \
+    --containerd none --mount-only "$PWD" --network vzNAT template:debian-12
+limactl start -y --name ids-rocky9   --cpus 4 --memory 4 --disk 20 --vm-type vz \
+    --containerd none --mount-only "$PWD" --network vzNAT template:rocky-9
+make linux                                        # target/linux/ids runs in both
+limactl shell --workdir / ids-debian12 ip -br a   # lima0 is reachable from the Mac
+```
+
+`--network vzNAT` gives the VM an address to attack from the Mac; `--mount-only` keeps the home directory out of it. Copy `rules/` and an `ids.toml` to `/var/lib/ids-test` in the VM, and run `ids` as a service would, which is how most of the bugs in #32 and #33 were found:
+
+```sh
+sudo systemd-run --unit ids-test --working-directory=/var/lib/ids-test \
+    "$REPO/target/linux/ids" serve --sensor lima0 --agent --listen 127.0.0.1:8099
+```
+
+(SELinux may refuse to run it from the mount on Rocky: copy it to `/opt/ids` first.) Then check, in a throwaway account:
+
+- [ ] six refused keys from one address (`ssh -i /dev/null -o IdentitiesOnly=yes -o BatchMode=yes root@VM`) raise `BHV-AUTH-FAILURES`
+- [ ] a successful login after that raises `BHV-AUTH-COMPROMISE`
+- [ ] failed `sudo` and `su` are seen, once each
+- [ ] `logger -t sshd` as an ordinary user raises nothing
+- [ ] the same on Rocky 9, with no login counted twice
+- [ ] `systemctl stop ids-test` ends `journalctl` too
+
+### After that
+
+The order agreed for Linux, and what is already decided:
+
+1. **systemd unit.** Alert logs and baselines are created readable by everyone, and alerts can quote lines from the protected auth log. Use `UMask=0077` or similar and a `StateDirectory`.
+2. **eBPF process and connection events**, with `aya`. Supported: Rocky 9 and later (kernel 5.14, the oldest, so test there), Amazon Linux 2023, Debian 12 and later. Not Rocky 8 or Amazon Linux 2. Name the process and the container in network alerts, and fall back to polling. Running programs from `/tmp` for less than 2 s is missed until then.
+3. **Capture on several interfaces.** On container hosts, traffic between containers never reaches `eth0`.
+
+Also open: the collector's list of remote sensors (`ServerState.sensors`) has no cap.
+
 ## 1. Linux first
 
 `ids` is meant to run on Linux machines; macOS is for development. In this order:
