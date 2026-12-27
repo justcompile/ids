@@ -7,9 +7,11 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 
 `ids` is meant to run on Linux machines; macOS is for development. In this order:
 
-- [ ] **Run the sensor and host agent as root on Linux** (S). Confirm live capture, `/var/log/auth.log` / `/var/log/secure` parsing, and that FIM can read `/etc/sudoers`. Fix what turns up before building on it.
-- [ ] **eBPF process and connection events** (L). With `aya`: every process start and outgoing connection as it happens, instead of a poll every 2 s, and the process (and container) named on network alerts. Falls back to polling where the kernel does not support it.
-- [ ] **journald reader** (S). Read the systemd journal directly instead of relying on `auth.log`.
+- [x] **One build for every distribution** (S). `make linux` builds on AlmaLinux 8 with libpcap linked in; CI runs it on Rocky Linux 9 and 10, Amazon Linux 2023, and Debian 12 and 13.
+- [ ] **Run the sensor and host agent as root on Linux** (S). Confirm live capture on a real interface, `/var/log/auth.log` / `/var/log/secure` parsing, and that FIM can read `/etc/sudoers`. Fix what turns up before building on it.
+- [ ] **journald reader** (S). Read the systemd journal directly: Debian 12 and Amazon Linux 2023 write no `auth.log` or `secure` by default.
+- [ ] **eBPF process and connection events** (L). With `aya`: every process start and outgoing connection as it happens, instead of a poll every 2 s, and the process (and container) named on network alerts. Falls back to polling where the kernel does not support it. Test on Rocky 9's kernel (5.14), the oldest supported.
+- [ ] **Capture on several interfaces** (M). On a container host, traffic between containers never reaches `eth0`.
 - [ ] **systemd unit and packages** (M). Units for the sensor, agent and server, a Dockerfile (sensor with `--net=host`), and distribution packages.
 - [ ] **eBPF file events** (M). Immediate file integrity events that name the process, keeping the scan as a periodic reconciliation. Replaces inotify where available.
 

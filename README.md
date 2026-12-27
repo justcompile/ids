@@ -309,15 +309,23 @@ make serve-demo    # dashboard with the demo replayed
 make sensor IFACE=en0   # live capture (sudo)
 make soak          # memory: a day of traffic, and floods
 make bench         # throughput, compared with the previous run
+make linux         # build for any Linux distribution, in a container
+make linux-test    # run that build on each supported distribution
 ```
 
-Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev`.
+Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev` (`libpcap-devel` on Red Hat-style distributions).
+
+### Linux builds
+
+`make linux` builds `target/linux/ids` with Podman or Docker. It runs on any distribution with glibc 2.28 or newer and needs nothing installed: it is built on AlmaLinux 8, with libpcap linked in, because Debian and Red Hat give the shared library different names. Releases are built the same way. `make linux-test` then checks detection, live capture and a clean stop on Rocky Linux 9 and 10, Amazon Linux 2023, and Debian 12 and 13.
+
+The included libpcap does not get the distribution's security updates; its version is set in `packaging/build-linux.sh`.
 
 ### Continuous integration
 
 | Workflow | Runs on | What it does |
 |---|---|---|
-| `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, and a build plus smoke test without libpcap |
+| `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, a build plus smoke test without libpcap, and the Linux release build run on every supported distribution (x86_64 and arm64) |
 | `fuzz.yml` | changes to `crates/`, `fuzz/` or `rules/`, Sundays | Every fuzz target for 1 minute (10 on Sundays); crashing inputs are uploaded as an artifact |
 | `security.yml` | dependency changes, Mondays | `cargo audit` against the RustSec advisory database |
 | `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64, Linux arm64 and macOS arm64 archives with checksums, publishes a GitHub release |

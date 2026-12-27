@@ -83,3 +83,19 @@ jobs:
           n=$(wc -l < alerts.json)
           echo "alerts: $n"
           test "$n" -ge 20
+
+  linux-release:
+    name: Linux release build (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      # The same build as release.yml, then run on every supported distribution:
+      # offline detection, live capture and a clean stop.
+      - run: make linux CONTAINER=docker
+      - run: make linux-test CONTAINER=docker
