@@ -2,11 +2,12 @@
 //! the engine over a channel.
 
 use crate::fim::FimScanner;
-use crate::logs::{spawn_command_source, FileTail, LogParser};
+use crate::logs::{journal_available, spawn_command_source, FileTail, LogParser, JOURNAL_COMMAND};
 use crate::process::ProcessMonitor;
 use crossbeam_channel::{unbounded, Sender};
-use ids_core::config::{expand_home, AgentConfig};
+use ids_core::config::{expand_home, AgentConfig, JournalMode, LogsConfig, AUTH_LOG_FILES};
 use ids_core::HostEvent;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -75,13 +76,18 @@ impl HostAgent {
             tracing::info!("file integrity monitor started (every {}s)", interval.as_secs());
         }
 
-        if cfg.logs.enabled && (!cfg.logs.files.is_empty() || !cfg.logs.commands.is_empty()) {
+        let sources = if cfg.logs.enabled {
+            LogSources::choose(&cfg.logs, journal_available(), |p| p.exists())?
+        } else {
+            LogSources::default()
+        };
+        if !sources.is_empty() {
             let (line_tx, line_rx) = unbounded::<(String, String)>();
-            for cmd in &cfg.logs.commands {
+            for cmd in &sources.commands {
                 handles.push(spawn_command_source(cmd.clone(), line_tx.clone(), stop.clone()));
             }
             let mut tails: Vec<FileTail> =
-                cfg.logs.files.iter().map(|p| FileTail::new(&expand_home(p), cfg.logs.from_start)).collect();
+                sources.files.iter().map(|p| FileTail::new(p, cfg.logs.from_start)).collect();
             let (tx, stop) = (tx.clone(), stop.clone());
             drop(line_tx);
             handles.push(std::thread::Builder::new().name("ids-logs".into()).spawn(move || {
@@ -100,7 +106,12 @@ impl HostAgent {
                         }
                     }
                     while let Ok((source, l)) = line_rx.try_recv() {
-                        for ev in parser.events(&source, &l) {
+                        let events = if source == JOURNAL_COMMAND {
+                            parser.journal_events(&l)
+                        } else {
+                            parser.events(&source, &l)
+                        };
+                        for ev in events {
                             if tx.send(ev).is_err() {
                                 return;
                             }
@@ -110,10 +121,15 @@ impl HostAgent {
                 }
             })?);
             tracing::info!(
-                "log monitor started ({} files, {} commands)",
-                cfg.logs.files.len(),
+                "log monitor started ({}{} files, {} commands)",
+                if sources.journal { "systemd journal, " } else { "" },
+                sources.files.len(),
                 cfg.logs.commands.len()
             );
+        }
+        if cfg.logs.enabled && !sources.logins {
+            let journal = if cfg.logs.journal == JournalMode::Off { "journal = false" } else { "no systemd journal" };
+            tracing::warn!("logins are not monitored: {journal}, and neither {} exists", AUTH_LOG_FILES.join(" nor "));
         }
 
         if handles.is_empty() {
@@ -134,11 +150,101 @@ impl HostAgent {
     }
 }
 
+/// What the log monitor follows.
+#[derive(Debug, Default, PartialEq)]
+struct LogSources {
+    journal: bool,
+    files: Vec<PathBuf>,
+    /// Including [`JOURNAL_COMMAND`] when `journal` is set.
+    commands: Vec<String>,
+    /// Some source can report logins.
+    logins: bool,
+}
+
+impl LogSources {
+    fn choose(cfg: &LogsConfig, journal_available: bool, exists: impl Fn(&Path) -> bool) -> anyhow::Result<LogSources> {
+        let journal = match cfg.journal {
+            JournalMode::Off => false,
+            JournalMode::Auto => journal_available,
+            JournalMode::On if journal_available => true,
+            JournalMode::On => {
+                anyhow::bail!("agent.logs.journal = true, but this machine has no systemd journal (or no journalctl)")
+            }
+        };
+        let is_auth_log = |p: &PathBuf| AUTH_LOG_FILES.iter().any(|a| p.as_os_str() == *a);
+        // The journal holds the auth logs' lines: following both would count
+        // every login twice. Without it, only the auth logs this system
+        // writes are followed (Debian has no `secure`, Rocky no `auth.log`).
+        let files: Vec<PathBuf> =
+            cfg.files.iter().map(|p| expand_home(p)).filter(|p| !is_auth_log(p) || (!journal && exists(p))).collect();
+        let mut commands = cfg.commands.clone();
+        if journal {
+            commands.push(JOURNAL_COMMAND.to_string());
+            #[cfg(unix)]
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if unsafe { libc::geteuid() } != 0 {
+                tracing::warn!("not running as root: the journal may not show other users' logins");
+            }
+        }
+        // Commands are the user's own (macOS `log stream` by default) and
+        // may well report logins.
+        let logins = journal || files.iter().any(is_auth_log) || !cfg.commands.is_empty();
+        Ok(LogSources { journal, files, commands, logins })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.commands.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ids_core::config::{FimConfig, LogsConfig, ProcessConfig};
     use std::io::Write;
+
+    #[test]
+    fn the_journal_replaces_the_auth_logs() {
+        let linux = LogsConfig {
+            enabled: true,
+            journal: JournalMode::Auto,
+            files: vec!["/var/log/auth.log".into(), "/var/log/secure".into(), "/var/log/nginx/error.log".into()],
+            commands: vec![],
+            from_start: false,
+        };
+        let only_secure = |p: &Path| p == Path::new("/var/log/secure");
+        let names = |s: &LogSources| s.files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
+
+        // Rocky: journal and `secure`. Only the journal, plus other files.
+        let s = LogSources::choose(&linux, true, only_secure).unwrap();
+        assert!(s.journal && s.logins);
+        assert_eq!(names(&s), ["/var/log/nginx/error.log"]);
+        assert_eq!(s.commands, [JOURNAL_COMMAND]);
+
+        // No systemd: the auth log that exists, quietly skipping the other.
+        let s = LogSources::choose(&linux, false, only_secure).unwrap();
+        assert!(!s.journal && s.logins);
+        assert_eq!(names(&s), ["/var/log/secure", "/var/log/nginx/error.log"]);
+        assert!(s.commands.is_empty());
+
+        // Neither: nothing reports logins (and the agent says so).
+        let s = LogSources::choose(&linux, false, |_| false).unwrap();
+        assert!(!s.logins);
+        assert_eq!(names(&s), ["/var/log/nginx/error.log"]);
+
+        // Off: the auth logs, as before.
+        let off = LogsConfig { journal: JournalMode::Off, ..linux.clone() };
+        assert!(!LogSources::choose(&off, true, only_secure).unwrap().journal);
+
+        // On, without a journal: a configuration error.
+        let on = LogsConfig { journal: JournalMode::On, ..linux.clone() };
+        assert!(LogSources::choose(&on, false, only_secure).is_err());
+
+        // macOS: `log stream` reports logins.
+        let mac = LogsConfig { files: vec![], commands: vec!["log stream".into()], ..linux };
+        let s = LogSources::choose(&mac, false, |_| false).unwrap();
+        assert!(s.logins && !s.journal);
+    }
 
     #[test]
     fn agent_emits_log_and_file_events() {
@@ -155,7 +261,13 @@ mod tests {
                 interval_secs: 1,
                 ..Default::default()
             },
-            logs: LogsConfig { files: vec![log.clone()], commands: vec![], from_start: false, enabled: true },
+            logs: LogsConfig {
+                files: vec![log.clone()],
+                commands: vec![],
+                from_start: false,
+                enabled: true,
+                journal: JournalMode::Off,
+            },
             process: ProcessConfig { enabled: false, interval_secs: 1 },
         };
         let (tx, rx) = unbounded();

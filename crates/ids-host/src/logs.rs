@@ -123,9 +123,22 @@ impl LogParser {
     /// Always a `LogLine`, plus an `Auth` event when the line is a new
     /// authentication result.
     pub fn events(&mut self, source: &str, line: &str) -> Vec<HostEvent> {
-        let ts = Timestamp::now();
+        self.emit(Timestamp::now(), source, line, |_| true)
+    }
+
+    /// Like [`events`](Self::events) for one line of [`JOURNAL_COMMAND`]
+    /// output. Only the real login programs, running as root, can raise an
+    /// `Auth` event: anyone can log a line that looks like sshd's.
+    pub fn journal_events(&mut self, json: &str) -> Vec<HostEvent> {
+        let Some(e) = JournalEntry::parse(json) else { return Vec::new() };
+        let ts = e.ts.unwrap_or_else(Timestamp::now);
+        self.emit(ts, JOURNAL_SOURCE, &e.line, |service| e.may_log_in(service))
+    }
+
+    fn emit(&mut self, ts: Timestamp, source: &str, line: &str, trusted: impl Fn(&str) -> bool) -> Vec<HostEvent> {
         let mut v = vec![HostEvent::LogLine { ts, source: source.to_string(), line: line.to_string() }];
-        if let Some((a, _)) = find_auth(line).filter(|(_, p)| self.is_new(p, line)) {
+        let auth = find_auth(line).filter(|(a, p)| trusted(&a.service) && self.is_new(p, line));
+        if let Some((a, _)) = auth {
             v.push(HostEvent::Auth {
                 ts,
                 service: a.service,
@@ -149,6 +162,108 @@ impl LogParser {
             self.failed.push_back(process);
         }
         !(known && p.summary)
+    }
+}
+
+/// Follows the systemd journal: auth and authpriv messages (what `auth.log`
+/// and `secure` hold), from now on, as JSON. `--all` keeps long messages,
+/// which would otherwise be `null`.
+pub const JOURNAL_COMMAND: &str =
+    "journalctl --follow --lines=0 --all --output=json SYSLOG_FACILITY=4 SYSLOG_FACILITY=10";
+
+/// The `source` of log events read from the journal.
+pub const JOURNAL_SOURCE: &str = "journal";
+
+/// Whether this machine runs systemd with a working `journalctl`.
+pub fn journal_available() -> bool {
+    Path::new("/run/systemd/system").exists()
+        && Command::new("journalctl")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+}
+
+/// One entry of `journalctl --output=json`.
+#[derive(Debug, PartialEq)]
+struct JournalEntry {
+    ts: Option<Timestamp>,
+    /// `ident[pid]: message`, as syslog writes it.
+    line: String,
+    /// `SYSLOG_IDENTIFIER`, which the sender chooses.
+    ident: String,
+    /// Set by journald from the sending process; the sender cannot forge
+    /// these, unlike `SYSLOG_IDENTIFIER` or the message. `_COMM` and `_EXE`
+    /// are read from `/proc` and are missing when the process exited first.
+    uid: Option<u32>,
+    comm: Option<String>,
+    exe: Option<String>,
+}
+
+impl JournalEntry {
+    fn parse(json: &str) -> Option<JournalEntry> {
+        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        let field = |name: &str| journal_field(v.get(name)?);
+        let message = field("MESSAGE")?.replace(['\n', '\r'], " ");
+        let comm = field("_COMM");
+        let ident = field("SYSLOG_IDENTIFIER").or_else(|| comm.clone()).unwrap_or_else(|| "unknown".into());
+        let line = match field("_PID").or_else(|| field("SYSLOG_PID")) {
+            Some(pid) => format!("{ident}[{pid}]: {message}"),
+            None => format!("{ident}: {message}"),
+        };
+        let ts = field("__REALTIME_TIMESTAMP")
+            .and_then(|us| us.parse::<i64>().ok())
+            .and_then(|us| Timestamp::from_microsecond(us).ok());
+        let (uid, exe) = (field("_UID").and_then(|u| u.parse().ok()), field("_EXE"));
+        Some(JournalEntry { ts, line, ident, uid, comm, exe })
+    }
+
+    /// Whether this entry comes from a program that logs `service` logins.
+    fn may_log_in(&self, service: &str) -> bool {
+        let (programs, setuid): (&[&str], bool) = match service {
+            // OpenSSH 9.8 and later log from sshd-session and sshd-auth.
+            "sshd" => (&["sshd", "sshd-session", "sshd-auth"], false),
+            "sudo" => (&["sudo"], true),
+            "su" => (&["su"], true),
+            _ => return false,
+        };
+        let named = |name: &str| programs.contains(&name);
+        // From root: the program must fit its name, when journald saw it in
+        // time. (Root could log anything anyway; this stops `logger`.)
+        if self.uid == Some(0) && named(self.comm.as_deref().unwrap_or(&self.ident)) {
+            return true;
+        }
+        // sudo and su run as the user who started them, so the user ID says
+        // nothing. Their executable does: only root can install a program in
+        // these directories. (A process could log and then quickly exec the
+        // real su before journald looks; that could only fake failures,
+        // because no sudo or su line counts as a successful login.)
+        setuid
+            && self.exe.as_deref().map(Path::new).is_some_and(|exe| {
+                exe.file_name().and_then(|f| f.to_str()).is_some_and(named)
+                    && exe.parent().is_some_and(|d| SYSTEM_BIN_DIRS.iter().any(|s| d == Path::new(s)))
+            })
+    }
+}
+
+/// Where distributions install sudo and su; only root can write to them.
+const SYSTEM_BIN_DIRS: [&str; 4] = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+
+/// A journal field: a string, an array of bytes when it is not valid
+/// UTF-8, or an array of either when the entry has the field more than
+/// once (the first is used).
+fn journal_field(v: &serde_json::Value) -> Option<String> {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) if items.iter().all(Value::is_u64) => {
+            let bytes: Vec<u8> = items.iter().filter_map(|b| b.as_u64()?.try_into().ok()).collect();
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Value::Array(items) => items.first().and_then(journal_field),
+        _ => None,
     }
 }
 
@@ -333,6 +448,15 @@ pub fn spawn_command_source(
                 if stop.load(Ordering::Relaxed) || !receiver_alive {
                     return;
                 }
+                // Under systemd, stopping the service signals the command at
+                // the same moment as us: give our own stop a moment to arrive
+                // before calling this an unexpected exit.
+                for _ in 0..20 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 if started.elapsed() > Duration::from_secs(60) {
                     backoff = 5;
                 }
@@ -482,6 +606,135 @@ mod tests {
             parser.events("secure", &format!("sshd[{pid}]: Failed password for root from 1.2.3.4 port 1 ssh2"));
         }
         assert_eq!(parser.failed.len(), MAX_FAILED);
+    }
+
+    /// A line as `journalctl --output=json` prints it.
+    fn journal(ident: &str, comm: &str, uid: u32, pid: u32, message: &str) -> String {
+        let exe = match comm {
+            "sudo" | "su" => format!("/usr/bin/{comm}"),
+            "logger" => "/usr/bin/logger".into(),
+            "sshd-session" => "/usr/libexec/openssh/sshd-session".into(),
+            _ => format!("/usr/sbin/{comm}"),
+        };
+        serde_json::json!({
+            "_EXE": exe,
+            "__REALTIME_TIMESTAMP": "1766878328123456",
+            "SYSLOG_FACILITY": "10",
+            "SYSLOG_IDENTIFIER": ident,
+            "_COMM": comm,
+            "_UID": uid.to_string(),
+            "_PID": pid.to_string(),
+            "MESSAGE": message,
+        })
+        .to_string()
+    }
+
+    fn journal_failures(lines: &[String]) -> Vec<String> {
+        let mut parser = LogParser::default();
+        let mut out = Vec::new();
+        for l in lines {
+            for e in parser.journal_events(l) {
+                if let HostEvent::Auth { service, outcome, user, src_ip, .. } = e {
+                    out.push(format!(
+                        "{service} {outcome:?} {} {}",
+                        user.unwrap_or_default(),
+                        src_ip.map_or("-".into(), |i| i.to_string())
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn journal_logins_from_the_real_programs() {
+        let failed = "Failed password for root from 192.168.64.1 port 57554 ssh2";
+        let lines = [
+            journal("sshd-session", "sshd-session", 0, 9, failed),
+            journal("sshd", "sshd", 0, 10, "Accepted publickey for al from 192.168.64.1 port 57600 ssh2: ED25519 SHA256:x"),
+            // sudo and su log as the user who ran them (seen on Debian 12).
+            journal("sudo", "sudo", 1000, 11, "      al : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/al ; USER=root ; COMMAND=/bin/id"),
+            // Red Hat logs both; they are one failure.
+            journal("su", "su", 1000, 12, "pam_unix(su-l:auth): authentication failure; logname=al uid=1000 euid=0 tty=pts/0 ruser=al rhost=  user=root"),
+            journal("su", "su", 1000, 12, "FAILED SU (to root) al on pts/0"),
+        ];
+        assert_eq!(
+            journal_failures(&lines),
+            ["sshd Failure root 192.168.64.1", "sshd Success al 192.168.64.1", "sudo Failure al -", "su Failure al -"]
+        );
+        let mut parser = LogParser::default();
+        let evs = parser.journal_events(&lines[0]);
+        let HostEvent::LogLine { ts, source, line } = &evs[0] else { panic!() };
+        assert_eq!((source.as_str(), line.as_str()), (JOURNAL_SOURCE, &*format!("sshd-session[9]: {failed}")));
+        assert_eq!(ts.as_microsecond(), 1_766_878_328_123_456);
+    }
+
+    #[test]
+    fn forged_journal_logins_are_only_log_lines() {
+        let fake = "Failed password for root from 203.0.113.9 port 1 ssh2";
+        // `logger -t sshd` as an ordinary user, and as root.
+        for (comm, uid) in [("logger", 1000), ("logger", 0), ("sshd", 1000)] {
+            let line = journal("sshd", comm, uid, 4242, fake);
+            assert!(journal_failures(std::slice::from_ref(&line)).is_empty(), "{comm} {uid}");
+            // Still a log line, for rules that match text.
+            let evs = LogParser::default().journal_events(&line);
+            assert!(matches!(&evs[..], [HostEvent::LogLine { line, .. }] if line == &format!("sshd[4242]: {fake}")));
+        }
+        // A forged line for a real su process cannot hide its failure.
+        let forged = journal("su", "logger", 1000, 12, "FAILED SU (to root) al on pts/0");
+        let real = journal("su", "su", 1000, 12, "FAILED SU (to root) al on pts/0");
+        assert_eq!(journal_failures(&[forged, real]), ["su Failure al -"]);
+
+        let su = |exe: Option<&str>, comm: Option<&str>, uid: u32| {
+            let mut e = serde_json::json!({"SYSLOG_IDENTIFIER": "su", "_UID": uid.to_string(), "_PID": "77",
+                "MESSAGE": "FAILED SU (to root) al on pts/0"});
+            if let Some(x) = exe {
+                e["_EXE"] = x.into();
+            }
+            if let Some(c) = comm {
+                e["_COMM"] = c.into();
+            }
+            journal_failures(&[e.to_string()]).len()
+        };
+        assert_eq!(su(Some("/usr/bin/su"), Some("su"), 1000), 1);
+        assert_eq!(su(Some("/bin/su"), None, 1000), 1);
+        // A copy named su, anywhere a user can write.
+        assert_eq!(su(Some("/home/al/su"), Some("su"), 1000), 0);
+        assert_eq!(su(Some("/tmp/bin/su"), Some("su"), 1000), 0);
+        // Exited before journald looked: only root's lines are trusted.
+        assert_eq!(su(None, None, 1000), 0);
+        assert_eq!(su(None, None, 0), 1);
+
+        // sshd's short-lived processes can lose their name too.
+        let sshd = |comm: Option<&str>, uid: u32| {
+            let mut e = serde_json::json!({"SYSLOG_IDENTIFIER": "sshd-session", "_UID": uid.to_string(), "_PID": "78",
+                "MESSAGE": "Connection closed by authenticating user root 192.168.64.1 port 57592 [preauth]"});
+            if let Some(c) = comm {
+                e["_COMM"] = c.into();
+            }
+            journal_failures(&[e.to_string()]).len()
+        };
+        assert_eq!(
+            (sshd(None, 0), sshd(Some("sshd-session"), 0), sshd(None, 1000), sshd(Some("logger"), 0)),
+            (1, 1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn journal_fields_in_every_shape() {
+        // Not UTF-8: an array of bytes.
+        let bytes = r#"{"MESSAGE":[70,97,105,108,101,100,32,255],"SYSLOG_IDENTIFIER":"x","_PID":"1"}"#;
+        assert_eq!(JournalEntry::parse(bytes).unwrap().line, "x[1]: Failed \u{fffd}");
+        // A field given twice.
+        let twice = r#"{"MESSAGE":["first","second"],"_COMM":"y"}"#;
+        assert_eq!(JournalEntry::parse(twice).unwrap().line, "y: first");
+        // Newlines would split one entry into several log lines.
+        let multi = r#"{"MESSAGE":"a\nb","SYSLOG_IDENTIFIER":"z"}"#;
+        assert_eq!(JournalEntry::parse(multi).unwrap().line, "z: a b");
+        // Too long without --all, missing, or not JSON.
+        for bad in [r#"{"MESSAGE":null}"#, r#"{"_PID":"1"}"#, "not json", ""] {
+            assert!(LogParser::default().journal_events(bad).is_empty(), "{bad}");
+        }
     }
 
     #[test]

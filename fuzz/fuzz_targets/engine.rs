@@ -29,6 +29,7 @@ fuzz_target!(|data: &[u8]| {
     let mut out = Vec::new();
     let mut rest = data;
     let mut t = 1_700_000_000i64;
+    let mut logs = ids_host::logs::LogParser::default();
     while let [kind, dt, l1, l2, tail @ ..] = rest {
         let n = usize::from(u16::from_be_bytes([*l1, *l2])).min(tail.len());
         let (body, next) = tail.split_at(n);
@@ -42,7 +43,10 @@ fuzz_target!(|data: &[u8]| {
             3 => LinkType::LinuxSll,
             4 => LinkType::LinuxSll2,
             _ => {
-                for mut ev in ids_host::logs::LogParser::default().events("auth", &String::from_utf8_lossy(body)) {
+                let text = String::from_utf8_lossy(body);
+                // A syslog line, or a systemd journal entry (JSON).
+                let events = if kind & 0x20 == 0 { logs.events("auth", &text) } else { logs.journal_events(&text) };
+                for mut ev in events {
                     // Packet time, not the wall clock, so runs are reproducible.
                     if let HostEvent::Auth { ts: t, .. } | HostEvent::LogLine { ts: t, .. } = &mut ev {
                         *t = ts;
