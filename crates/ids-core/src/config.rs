@@ -518,6 +518,10 @@ impl Default for FimConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct LogsConfig {
     pub enabled: bool,
+    /// Read logins from the systemd journal: `"auto"` (when systemd is
+    /// running and `journalctl` works), `true` or `false`. While it is read,
+    /// [`AUTH_LOG_FILES`] are not followed: the journal holds the same lines.
+    pub journal: JournalMode,
     /// Log files to follow (rotation-aware).
     pub files: Vec<PathBuf>,
     /// Commands whose stdout is followed line by line (e.g. macOS `log stream`).
@@ -531,6 +535,7 @@ impl Default for LogsConfig {
         if cfg!(target_os = "macos") {
             LogsConfig {
                 enabled: true,
+                journal: JournalMode::Auto,
                 files: vec![],
                 commands: vec![
                     "log stream --style syslog --predicate 'process == \"sshd\" OR process == \"sudo\" OR process == \"su\" OR process == \"screensharingd\"'".into(),
@@ -540,10 +545,51 @@ impl Default for LogsConfig {
         } else {
             LogsConfig {
                 enabled: true,
-                files: vec!["/var/log/auth.log".into(), "/var/log/secure".into()],
+                journal: JournalMode::Auto,
+                files: AUTH_LOG_FILES.iter().map(PathBuf::from).collect(),
                 commands: vec![],
                 from_start: false,
             }
+        }
+    }
+}
+
+/// Where syslog daemons write logins: Debian and Ubuntu, Red Hat and its
+/// relatives.
+pub const AUTH_LOG_FILES: [&str; 2] = ["/var/log/auth.log", "/var/log/secure"];
+
+/// `journal = "auto" | true | false` in `[agent.logs]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JournalMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl Serialize for JournalMode {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            JournalMode::Auto => s.serialize_str("auto"),
+            JournalMode::On => s.serialize_bool(true),
+            JournalMode::Off => s.serialize_bool(false),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for JournalMode {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(true) => Ok(JournalMode::On),
+            Raw::Bool(false) => Ok(JournalMode::Off),
+            Raw::Str(s) if s == "auto" => Ok(JournalMode::Auto),
+            Raw::Str(s) => Err(serde::de::Error::custom(format!("journal must be \"auto\", true or false, not {s:?}"))),
         }
     }
 }
@@ -574,6 +620,23 @@ pub fn expand_home(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn journal_is_auto_true_or_false() {
+        let journal =
+            |v: &str| toml::from_str::<Config>(&format!("[agent.logs]\njournal = {v}")).map(|c| c.agent.logs.journal);
+        assert_eq!(journal("\"auto\"").unwrap(), JournalMode::Auto);
+        assert_eq!(journal("true").unwrap(), JournalMode::On);
+        assert_eq!(journal("false").unwrap(), JournalMode::Off);
+        assert!(journal("\"yes\"").unwrap_err().to_string().contains("auto"));
+        assert_eq!(toml::from_str::<Config>("").unwrap().agent.logs.journal, JournalMode::Auto);
+        // Printed by `ids config` as it is written.
+        for v in ["\"auto\"", "true", "false"] {
+            let printed =
+                toml::to_string(&toml::from_str::<Config>(&format!("[agent.logs]\njournal = {v}")).unwrap()).unwrap();
+            assert!(printed.contains(&format!("journal = {v}")), "{printed}");
+        }
+    }
 
     #[test]
     fn empty_config_is_valid() {

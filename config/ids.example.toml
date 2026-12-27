@@ -177,6 +177,10 @@ baseline = "fim-baseline.json"
 
 [agent.logs]
 enabled = true
+# Logins from the systemd journal: "auto" (when systemd runs), true or false.
+# While it is read, /var/log/auth.log and /var/log/secure are not followed
+# (the journal holds the same lines); other files below still are.
+journal = "auto"
 files = ["/var/log/auth.log", "/var/log/secure"]
 # Commands whose output is followed, e.g. on macOS:
 # commands = ["log stream --style syslog --predicate 'process == \"sshd\" OR process == \"sudo\"'"]

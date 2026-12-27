@@ -3,56 +3,40 @@
 Roughly in priority order within each section. The `[ ]` items are open; tick them as they land.
 Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 
-## Next up: journald support
+## Done: journald support
 
-- [ ] **Read logins from the systemd journal** (S). A default Debian 12 or Amazon Linux 2023 install has no rsyslog, so there is no `/var/log/auth.log` or `/var/log/secure` and the agent sees no logins at all.
+`[agent.logs] journal = "auto"` (the default) follows `journalctl --output=json` when systemd runs, and stops following `auth.log` and `secure`, which hold the same lines. Without a journal or an auth log, the agent warns that logins are not monitored.
 
-Start from `main` once these are merged (the order does not matter):
+What journald records about the sender decides which lines may count as logins, because anyone can write a fake sshd line with `logger`:
 
-- **#32** `build/portable-linux`: one Linux binary (`make linux`, `make linux-test`), and SIGTERM and quiet interfaces no longer stop a clean shutdown. It also reorders section 1 below.
-- **#33** `fix/linux-host-agent`: SSH, `su` and home directory fixes, and `LogParser` in `crates/ids-host/src/logs.rs`, which this builds on.
+- **sshd:** only lines from root, from a process named like sshd (`sshd`, `sshd-session`, `sshd-auth`). journald may lose the name of a process that exits quickly; then the identifier must fit.
+- **sudo and su:** these log as the user who ran them (`_UID=1000`), so the executable is checked instead: `/usr/bin/sudo` or `/usr/bin/su`, in a directory only root can write. A process that logs and then quickly runs the real `su` could still fake *failures*, never a successful login.
 
-### Design
+Tested on Debian 12 (no rsyslog) and Rocky 9 (journal and `secure`) in Lima VMs, with `ids agent` running under `systemd-run`:
 
-- **Follow `journalctl`, do not link libsystemd.** The release build is one binary with no libraries to install, and must stay that way. `spawn_command_source` in `logs.rs` already follows a command, restarts it with back-off and ends its process group on stop.
-- **Command:** `journalctl --follow --lines=0 --output=json SYSLOG_FACILITY=4 SYSLOG_FACILITY=10` (auth and authpriv: what those two files hold). JSON, because the fields starting with `_` are set by journald and cannot be forged by the sender.
-- **Only trust login lines from the real programs.** Any user can run `logger -t sshd "Failed password for root from ..."`. Before a line may become an `Auth` event, require `_UID=0` and that `_COMM` fits the service (`sshd`, `sshd-session`, `sshd-auth`, `sudo`, `su`). Check on a real system which `_UID` each line has: part of sshd runs unprivileged. Other lines stay plain `LogLine` events, for rules such as HOST-2031.
-- **Reuse the patterns.** Rebuild `ident[pid]: message` from `SYSLOG_IDENTIFIER`, `_PID` and `MESSAGE` and give it to `LogParser`, which counts each login process once. `MESSAGE` is an array of bytes when it is not valid UTF-8. Take the time from `__REALTIME_TIMESTAMP` (microseconds); `LogParser` uses the current time today.
-- **Pick the source automatically.** New `[agent.logs]` setting `journal = "auto" | true | false`, default `auto`: the journal if `/run/systemd/system` exists and `journalctl` runs, otherwise `files`. With the journal in use, skip the default auth files, because Rocky has both and every login would count twice. Files the user listed for other purposes must still be followed.
-- **Warn when nothing can be read.** If there is neither a journal nor a readable auth log, say that logins are not monitored. Drop today's warning on Rocky that `/var/log/auth.log` is missing.
-- **Restarts:** starting at the end loses what was logged while the agent was down. `--after-cursor` with the last `__CURSOR` saved next to the FIM baseline would close that. Optional for the first version.
-- Update `config/ids.example.toml`, the README, and the limits it lists.
+- [x] six refused keys from one address raise `BHV-AUTH-FAILURES` on the fifth
+- [x] a successful login after that raises `BHV-AUTH-COMPROMISE` ("after 6 failures")
+- [x] failed `sudo` raises `HOST-2032` once per attempt, and failed `su` counts once per attempt (the alert fires on the fifth)
+- [x] `logger -t sshd` raises nothing, as an ordinary user or as root
+- [x] the same on Rocky 9, with no login counted twice
+- [x] `systemctl stop ids-test` ends `journalctl` too, without a spurious "exited" warning
+- [x] with `journal = false`, Rocky follows `secure` and Debian warns that logins are not monitored
 
-### Testing it for real
-
-Unit tests with captured JSON lines, then VMs. [Lima](https://lima-vm.io) works well on a Mac (`brew install lima`); containers do not run systemd or sshd. From the repository:
+The VMs are kept for the next round (`limactl list`), created without mounting the Mac's disk (`--mount-none`); copy the binary in with `limactl copy target/linux/ids ids-debian12:/tmp/ids`. Lima set-up as before:
 
 ```sh
 limactl start -y --name ids-debian12 --cpus 4 --memory 4 --disk 20 --vm-type vz \
-    --containerd none --mount-only "$PWD" --network vzNAT template:debian-12
+    --containerd none --mount-none --network vzNAT template:debian-12
 limactl start -y --name ids-rocky9   --cpus 4 --memory 4 --disk 20 --vm-type vz \
-    --containerd none --mount-only "$PWD" --network vzNAT template:rocky-9
+    --containerd none --mount-none --network vzNAT template:rocky-9
 make linux                                        # target/linux/ids runs in both
-limactl shell --workdir / ids-debian12 ip -br a   # lima0 is reachable from the Mac
 ```
 
-`--network vzNAT` gives the VM an address to attack from the Mac; `--mount-only` keeps the home directory out of it. Copy `rules/` and an `ids.toml` to `/var/lib/ids-test` in the VM, and run `ids` as a service would, which is how most of the bugs in #32 and #33 were found:
+Left for later:
 
-```sh
-sudo systemd-run --unit ids-test --working-directory=/var/lib/ids-test \
-    "$REPO/target/linux/ids" serve --sensor lima0 --agent --listen 127.0.0.1:8099
-```
+- [ ] **Resume the journal after a restart** (S). `--lines=0` loses what was logged while the agent was down. `--after-cursor` with the last `__CURSOR` saved next to the FIM baseline would close that.
 
-(SELinux may refuse to run it from the mount on Rocky: copy it to `/opt/ids` first.) Then check, in a throwaway account:
-
-- [ ] six refused keys from one address (`ssh -i /dev/null -o IdentitiesOnly=yes -o BatchMode=yes root@VM`) raise `BHV-AUTH-FAILURES`
-- [ ] a successful login after that raises `BHV-AUTH-COMPROMISE`
-- [ ] failed `sudo` and `su` are seen, once each
-- [ ] `logger -t sshd` as an ordinary user raises nothing
-- [ ] the same on Rocky 9, with no login counted twice
-- [ ] `systemctl stop ids-test` ends `journalctl` too
-
-### After that
+## Next up
 
 The order agreed for Linux, and what is already decided:
 
@@ -68,7 +52,7 @@ Also open: the collector's list of remote sensors (`ServerState.sensors`) has no
 
 - [x] **One build for every distribution** (S). `make linux` builds on AlmaLinux 8 with libpcap linked in; CI runs it on Rocky Linux 9 and 10, Amazon Linux 2023, and Debian 12 and 13.
 - [ ] **Run the sensor and host agent as root on Linux** (S). Confirm live capture on a real interface, `/var/log/auth.log` / `/var/log/secure` parsing, and that FIM can read `/etc/sudoers`. Fix what turns up before building on it.
-- [ ] **journald reader** (S). Read the systemd journal directly: Debian 12 and Amazon Linux 2023 write no `auth.log` or `secure` by default.
+- [x] **journald reader** (S). Logins from the systemd journal (`journal = "auto"`), so Debian 12 and Amazon Linux 2023, which write no `auth.log` or `secure` by default, are covered.
 - [ ] **eBPF process and connection events** (L). With `aya`: every process start and outgoing connection as it happens, instead of a poll every 2 s, and the process (and container) named on network alerts. Falls back to polling where the kernel does not support it. Test on Rocky 9's kernel (5.14), the oldest supported.
 - [ ] **Capture on several interfaces** (M). On a container host, traffic between containers never reaches `eth0`.
 - [ ] **systemd unit and packages** (M). Units for the sensor, agent and server, a Dockerfile (sensor with `--net=host`), and distribution packages.
