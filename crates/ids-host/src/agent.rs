@@ -5,13 +5,68 @@ use crate::fim::FimScanner;
 use crate::logs::{journal_available, spawn_command_source, FileTail, LogParser, JOURNAL_COMMAND};
 use crate::process::ProcessMonitor;
 use crossbeam_channel::{unbounded, Sender};
-use ids_core::config::{expand_home, AgentConfig, JournalMode, LogsConfig, AUTH_LOG_FILES};
+use ids_core::config::{expand_home, AgentConfig, LogsConfig, ProcessConfig, Toggle, AUTH_LOG_FILES};
 use ids_core::HostEvent;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// New processes, from the kernel or by polling.
+enum Processes {
+    #[cfg(target_os = "linux")]
+    Ebpf(crate::ebpf::ExecMonitor),
+    /// The monitor, the interval and when to poll next.
+    Poll(ProcessMonitor, Duration, Instant),
+}
+
+impl Processes {
+    fn open(cfg: &ProcessConfig) -> anyhow::Result<Processes> {
+        let interval = Duration::from_secs(cfg.interval_secs.max(1));
+        #[cfg(target_os = "linux")]
+        if cfg.ebpf != Toggle::Off {
+            match crate::ebpf::ExecMonitor::start() {
+                Ok(m) => {
+                    tracing::info!("process monitor started (eBPF)");
+                    return Ok(Processes::Ebpf(m));
+                }
+                Err(e) if cfg.ebpf == Toggle::On => {
+                    return Err(e.context("eBPF process monitor (agent.process.ebpf = \"auto\" polls instead)"));
+                }
+                Err(e) => tracing::warn!(
+                    "eBPF process monitor unavailable, so programs that run for less than {}s are missed: {e:#}",
+                    interval.as_secs()
+                ),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        if cfg.ebpf == Toggle::On {
+            anyhow::bail!("agent.process.ebpf = true: eBPF is only available on Linux");
+        }
+        let mon = ProcessMonitor::new().map_err(|e| {
+            anyhow::anyhow!("process monitor: {e} (set agent.process.enabled = false to run without it)")
+        })?;
+        tracing::info!("process monitor started (every {}s)", interval.as_secs());
+        Ok(Processes::Poll(mon, interval, Instant::now()))
+    }
+
+    /// The processes started since the last call, waiting for some first.
+    fn next(&mut self, stop: &AtomicBool) -> Vec<HostEvent> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Processes::Ebpf(m) => m.poll(Duration::from_millis(500)),
+            Processes::Poll(m, interval, due) => {
+                sleep_until(stop, due.saturating_duration_since(Instant::now()));
+                *due = Instant::now() + *interval;
+                if stop.load(Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                m.poll()
+            }
+        }
+    }
+}
 
 pub struct HostAgent {
     handles: Vec<JoinHandle<()>>,
@@ -34,21 +89,16 @@ impl HostAgent {
 
         if cfg.process.enabled {
             let (tx, stop) = (tx.clone(), stop.clone());
-            let interval = Duration::from_secs(cfg.process.interval_secs.max(1));
-            let mut mon = ProcessMonitor::new().map_err(|e| {
-                anyhow::anyhow!("process monitor: {e} (set agent.process.enabled = false to run without it)")
-            })?;
+            let mut mon = Processes::open(&cfg.process)?;
             handles.push(std::thread::Builder::new().name("ids-proc".into()).spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    for ev in mon.poll() {
+                    for ev in mon.next(&stop) {
                         if tx.send(ev).is_err() {
                             return;
                         }
                     }
-                    sleep_until(&stop, interval);
                 }
             })?);
-            tracing::info!("process monitor started (every {}s)", interval.as_secs());
         }
 
         if cfg.fim.enabled {
@@ -128,7 +178,7 @@ impl HostAgent {
             );
         }
         if cfg.logs.enabled && !sources.logins {
-            let journal = if cfg.logs.journal == JournalMode::Off { "journal = false" } else { "no systemd journal" };
+            let journal = if cfg.logs.journal == Toggle::Off { "journal = false" } else { "no systemd journal" };
             tracing::warn!("logins are not monitored: {journal}, and neither {} exists", AUTH_LOG_FILES.join(" nor "));
         }
 
@@ -164,10 +214,10 @@ struct LogSources {
 impl LogSources {
     fn choose(cfg: &LogsConfig, journal_available: bool, exists: impl Fn(&Path) -> bool) -> anyhow::Result<LogSources> {
         let journal = match cfg.journal {
-            JournalMode::Off => false,
-            JournalMode::Auto => journal_available,
-            JournalMode::On if journal_available => true,
-            JournalMode::On => {
+            Toggle::Off => false,
+            Toggle::Auto => journal_available,
+            Toggle::On if journal_available => true,
+            Toggle::On => {
                 anyhow::bail!("agent.logs.journal = true, but this machine has no systemd journal (or no journalctl)")
             }
         };
@@ -207,7 +257,7 @@ mod tests {
     fn the_journal_replaces_the_auth_logs() {
         let linux = LogsConfig {
             enabled: true,
-            journal: JournalMode::Auto,
+            journal: Toggle::Auto,
             files: vec!["/var/log/auth.log".into(), "/var/log/secure".into(), "/var/log/nginx/error.log".into()],
             commands: vec![],
             from_start: false,
@@ -233,11 +283,11 @@ mod tests {
         assert_eq!(names(&s), ["/var/log/nginx/error.log"]);
 
         // Off: the auth logs, as before.
-        let off = LogsConfig { journal: JournalMode::Off, ..linux.clone() };
+        let off = LogsConfig { journal: Toggle::Off, ..linux.clone() };
         assert!(!LogSources::choose(&off, true, only_secure).unwrap().journal);
 
         // On, without a journal: a configuration error.
-        let on = LogsConfig { journal: JournalMode::On, ..linux.clone() };
+        let on = LogsConfig { journal: Toggle::On, ..linux.clone() };
         assert!(LogSources::choose(&on, false, only_secure).is_err());
 
         // macOS: `log stream` reports logins.
@@ -266,9 +316,9 @@ mod tests {
                 commands: vec![],
                 from_start: false,
                 enabled: true,
-                journal: JournalMode::Off,
+                journal: Toggle::Off,
             },
-            process: ProcessConfig { enabled: false, interval_secs: 1 },
+            process: ProcessConfig { enabled: false, ..Default::default() },
         };
         let (tx, rx) = unbounded();
         let agent = HostAgent::start(&cfg, tx).unwrap();

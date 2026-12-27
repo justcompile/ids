@@ -521,7 +521,7 @@ pub struct LogsConfig {
     /// Read logins from the systemd journal: `"auto"` (when systemd is
     /// running and `journalctl` works), `true` or `false`. While it is read,
     /// [`AUTH_LOG_FILES`] are not followed: the journal holds the same lines.
-    pub journal: JournalMode,
+    pub journal: Toggle,
     /// Log files to follow (rotation-aware).
     pub files: Vec<PathBuf>,
     /// Commands whose stdout is followed line by line (e.g. macOS `log stream`).
@@ -535,7 +535,7 @@ impl Default for LogsConfig {
         if cfg!(target_os = "macos") {
             LogsConfig {
                 enabled: true,
-                journal: JournalMode::Auto,
+                journal: Toggle::Auto,
                 files: vec![],
                 commands: vec![
                     "log stream --style syslog --predicate 'process == \"sshd\" OR process == \"sudo\" OR process == \"su\" OR process == \"screensharingd\"'".into(),
@@ -545,7 +545,7 @@ impl Default for LogsConfig {
         } else {
             LogsConfig {
                 enabled: true,
-                journal: JournalMode::Auto,
+                journal: Toggle::Auto,
                 files: AUTH_LOG_FILES.iter().map(PathBuf::from).collect(),
                 commands: vec![],
                 from_start: false,
@@ -558,26 +558,28 @@ impl Default for LogsConfig {
 /// relatives.
 pub const AUTH_LOG_FILES: [&str; 2] = ["/var/log/auth.log", "/var/log/secure"];
 
-/// `journal = "auto" | true | false` in `[agent.logs]`.
+/// A feature to use when the system supports it (`"auto"`), always (`true`,
+/// failing without it) or never (`false`): `journal` in `[agent.logs]`,
+/// `ebpf` in `[agent.process]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum JournalMode {
+pub enum Toggle {
     #[default]
     Auto,
     On,
     Off,
 }
 
-impl Serialize for JournalMode {
+impl Serialize for Toggle {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            JournalMode::Auto => s.serialize_str("auto"),
-            JournalMode::On => s.serialize_bool(true),
-            JournalMode::Off => s.serialize_bool(false),
+            Toggle::Auto => s.serialize_str("auto"),
+            Toggle::On => s.serialize_bool(true),
+            Toggle::Off => s.serialize_bool(false),
         }
     }
 }
 
-impl<'de> Deserialize<'de> for JournalMode {
+impl<'de> Deserialize<'de> for Toggle {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(untagged)]
@@ -586,10 +588,10 @@ impl<'de> Deserialize<'de> for JournalMode {
             Str(String),
         }
         match Raw::deserialize(d)? {
-            Raw::Bool(true) => Ok(JournalMode::On),
-            Raw::Bool(false) => Ok(JournalMode::Off),
-            Raw::Str(s) if s == "auto" => Ok(JournalMode::Auto),
-            Raw::Str(s) => Err(serde::de::Error::custom(format!("journal must be \"auto\", true or false, not {s:?}"))),
+            Raw::Bool(true) => Ok(Toggle::On),
+            Raw::Bool(false) => Ok(Toggle::Off),
+            Raw::Str(s) if s == "auto" => Ok(Toggle::Auto),
+            Raw::Str(s) => Err(serde::de::Error::custom(format!("expected \"auto\", true or false, not {s:?}"))),
         }
     }
 }
@@ -598,12 +600,16 @@ impl<'de> Deserialize<'de> for JournalMode {
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessConfig {
     pub enabled: bool,
+    /// Programs reported by the kernel as they start (Linux 5.8 and later,
+    /// as root), instead of polling the process table.
+    pub ebpf: Toggle,
+    /// How often to poll, without eBPF.
     pub interval_secs: u64,
 }
 
 impl Default for ProcessConfig {
     fn default() -> Self {
-        ProcessConfig { enabled: true, interval_secs: 2 }
+        ProcessConfig { enabled: true, ebpf: Toggle::Auto, interval_secs: 2 }
     }
 }
 
@@ -625,11 +631,11 @@ mod tests {
     fn journal_is_auto_true_or_false() {
         let journal =
             |v: &str| toml::from_str::<Config>(&format!("[agent.logs]\njournal = {v}")).map(|c| c.agent.logs.journal);
-        assert_eq!(journal("\"auto\"").unwrap(), JournalMode::Auto);
-        assert_eq!(journal("true").unwrap(), JournalMode::On);
-        assert_eq!(journal("false").unwrap(), JournalMode::Off);
+        assert_eq!(journal("\"auto\"").unwrap(), Toggle::Auto);
+        assert_eq!(journal("true").unwrap(), Toggle::On);
+        assert_eq!(journal("false").unwrap(), Toggle::Off);
         assert!(journal("\"yes\"").unwrap_err().to_string().contains("auto"));
-        assert_eq!(toml::from_str::<Config>("").unwrap().agent.logs.journal, JournalMode::Auto);
+        assert_eq!(toml::from_str::<Config>("").unwrap().agent.logs.journal, Toggle::Auto);
         // Printed by `ids config` as it is written.
         for v in ["\"auto\"", "true", "false"] {
             let printed =

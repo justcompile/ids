@@ -3,6 +3,25 @@
 Roughly in priority order within each section. The `[ ]` items are open; tick them as they land.
 Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 
+## Done: eBPF process events
+
+`[agent.process] ebpf = "auto"` (the default) loads `crates/ids-host/bpf/process.o` on Linux and reports every program as it starts; `true` fails without it, `false` polls. Decisions, for the connection events that come next:
+
+- **`sched_process_exec`, as a raw tracepoint.** It fires once a program has loaded, in the new program, so failed `execve` calls never appear. A raw tracepoint attaches through `bpf()` alone; an ordinary one needs `perf_event_open`, which Debian refuses without `CAP_SYS_ADMIN` (`perf_event_paranoid = 3`).
+- **Arguments from the new process's memory** (`mm->arg_start..arg_end`), which the kernel has just written. Reading them from the caller on the way into `execve` failed for most programs (`EFAULT`): pages the child has not touched since `fork` cannot be read from eBPF.
+- **Offsets from the kernel's BTF, not CO-RE.** aya cannot relocate field accesses in Rust eBPF programs, so `crates/ids-host/src/btf.rs` finds the offsets and they are set as globals when loading. Tracepoint record layouts differ too: Red Hat's common header is 4 bytes longer.
+- **aya 0.14 with aya-ebpf 0.2.1**: 0.15 and later need Rust 1.98. The object is committed (`make ebpf`), checked by CI.
+
+Tested in the Lima VMs (below), with the agent under the systemd unit:
+
+- [x] Rocky 9 (5.14) and Debian 12 (6.1) load it, SELinux enforcing on Rocky
+- [x] a program in `/tmp` that runs for 1 ms raises `HOST-2003`, also when run as `./idsflash`
+- [x] `sudo -u idstest bash -c '... curl ... | sh'` raises `HOST-2002` for both `sudo` and `bash`, with parent, user and full arguments
+- [x] a failed exec (`sudo /tmp/nonexistent`) is not reported
+- [x] 5,000 programs in 1.5 s: all 5,000 reported on both, none lost
+- [x] arguments over 4 KB end in `...`
+- [x] not root: falls back to polling with a warning saying why; `ebpf = true` then refuses to start; `ebpf = false` polls
+
 ## Done: journald support
 
 `[agent.logs] journal = "auto"` (the default) follows `journalctl --output=json` when systemd runs, and stops following `auth.log` and `secure`, which hold the same lines. Without a journal or an auth log, the agent warns that logins are not monitored.
@@ -41,8 +60,9 @@ Left for later:
 The order agreed for Linux, and what is already decided:
 
 1. ~~**systemd unit.**~~ Done: `packaging/systemd/` (sensor per interface, agent, server), `packaging/install-systemd.sh`, private state directories, and alert logs and baselines created owner-only. Tested on Debian 12 and Rocky 9 (SELinux enforcing).
-2. **eBPF process and connection events**, with `aya`. Supported: Rocky 9 and later (kernel 5.14, the oldest, so test there), Amazon Linux 2023, Debian 12 and later. Not Rocky 8 or Amazon Linux 2. Name the process and the container in network alerts, and fall back to polling. Running programs from `/tmp` for less than 2 s is missed until then.
-3. **Capture on several interfaces.** On container hosts, traffic between containers never reaches `eth0`.
+2. ~~**eBPF process events.**~~ Done; see above.
+3. **eBPF connection events**, building on the process monitor (`ebpf/`, `crates/ids-host/src/ebpf.rs`): name the process and the container in network alerts. Container: `bpf_get_current_cgroup_id()` and the cgroup's path. The same supported kernels; test on Rocky 9.
+4. **Capture on several interfaces.** On container hosts, traffic between containers never reaches `eth0`.
 
 Also open: the collector's list of remote sensors (`ServerState.sensors`) has no cap.
 
@@ -53,7 +73,8 @@ Also open: the collector's list of remote sensors (`ServerState.sensors`) has no
 - [x] **One build for every distribution** (S). `make linux` builds on AlmaLinux 8 with libpcap linked in; CI runs it on Rocky Linux 9 and 10, Amazon Linux 2023, and Debian 12 and 13.
 - [ ] **Run the sensor and host agent as root on Linux** (S). Confirm live capture on a real interface, `/var/log/auth.log` / `/var/log/secure` parsing, and that FIM can read `/etc/sudoers`. Fix what turns up before building on it.
 - [x] **journald reader** (S). Logins from the systemd journal (`journal = "auto"`), so Debian 12 and Amazon Linux 2023, which write no `auth.log` or `secure` by default, are covered.
-- [ ] **eBPF process and connection events** (L). With `aya`: every process start and outgoing connection as it happens, instead of a poll every 2 s, and the process (and container) named on network alerts. Falls back to polling where the kernel does not support it. Test on Rocky 9's kernel (5.14), the oldest supported.
+- [x] **eBPF process events** (M). Every program as it starts, with its arguments, instead of a poll every 2 s; polling where eBPF is not available.
+- [ ] **eBPF connection events** (M). Every outgoing connection as it happens, and the process (and container) named on network alerts.
 - [ ] **Capture on several interfaces** (M). On a container host, traffic between containers never reaches `eth0`.
 - [x] **systemd units** (S). `ids-sensor@IFACE`, `ids-agent` and `ids-server` in `packaging/systemd/`, hardened (`systemd-analyze security` 1.5–2.6), installed by `packaging/install-systemd.sh`.
 - [ ] **Packages and a container image** (M). `.deb` and `.rpm` with the units (in `/usr/lib/systemd/system`, the binary in `/usr/bin`), and a Dockerfile (sensor with `--net=host`).

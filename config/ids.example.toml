@@ -189,4 +189,8 @@ from_start = false
 
 [agent.process]
 enabled = true
-interval_secs = 2
+# On Linux 5.8 and later, as root: every program as it starts, however briefly
+# it runs. "auto" falls back to polling where the kernel or permissions do not
+# allow eBPF; true fails instead; false always polls.
+ebpf = "auto"
+interval_secs = 2               # how often to poll, without eBPF

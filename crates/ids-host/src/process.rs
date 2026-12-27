@@ -1,17 +1,39 @@
 //! New-process monitoring by diffing the process table.
 //!
-//! Polling misses processes that live shorter than the poll interval; kernel
-//! telemetry (eBPF on Linux, EndpointSecurity on macOS) is the way to close
-//! that gap and is a natural extension point here.
+//! Polling misses processes that live shorter than the poll interval. On
+//! Linux, the eBPF monitor (`ebpf.rs`) is used instead where it can be;
+//! EndpointSecurity would do the same on macOS.
 
 use ids_core::HostEvent;
 use jiff::Timestamp;
 use std::collections::HashSet;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind, Users};
 
+/// User names by id, read again when an id is not known.
+pub(crate) struct UserNames {
+    users: Users,
+}
+
+impl UserNames {
+    pub(crate) fn new() -> Result<Self, sysinfo::Error> {
+        Ok(UserNames { users: Users::new_with_refreshed_list()? })
+    }
+
+    /// `refreshed` limits rereading the user table to once per batch.
+    pub(crate) fn name(&mut self, uid: &sysinfo::Uid, refreshed: &mut bool) -> Option<String> {
+        let mut name = self.users.get_user_by_id(uid).map(|u| u.name().to_string());
+        if name.is_none() && !*refreshed {
+            self.users.refresh();
+            *refreshed = true;
+            name = self.users.get_user_by_id(uid).map(|u| u.name().to_string());
+        }
+        name
+    }
+}
+
 pub struct ProcessMonitor {
     sys: System,
-    users: Users,
+    users: UserNames,
     known: HashSet<(Pid, u64)>,
     seeded: bool,
 }
@@ -19,12 +41,7 @@ pub struct ProcessMonitor {
 impl ProcessMonitor {
     /// Fails if the platform's process or user tables cannot be read.
     pub fn new() -> Result<Self, sysinfo::Error> {
-        Ok(ProcessMonitor {
-            sys: System::new()?,
-            users: Users::new_with_refreshed_list()?,
-            known: HashSet::new(),
-            seeded: false,
-        })
+        Ok(ProcessMonitor { sys: System::new()?, users: UserNames::new()?, known: HashSet::new(), seeded: false })
     }
 
     /// Returns events for processes started since the previous poll. The
@@ -45,12 +62,7 @@ impl ProcessMonitor {
             if !self.seeded || self.known.contains(&key) {
                 continue;
             }
-            let mut user = p.user_id().and_then(|uid| self.users.get_user_by_id(uid)).map(|u| u.name().to_string());
-            if user.is_none() && p.user_id().is_some() && !refreshed_users {
-                self.users.refresh();
-                refreshed_users = true;
-                user = p.user_id().and_then(|uid| self.users.get_user_by_id(uid)).map(|u| u.name().to_string());
-            }
+            let user = p.user_id().and_then(|uid| self.users.name(uid, &mut refreshed_users));
             let cmdline = p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
             events.push(HostEvent::ProcessStart {
                 ts,

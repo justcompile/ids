@@ -1,6 +1,7 @@
 # Host agent: logins, file integrity and processes.
 # Runs as root, to read /etc/shadow, the whole journal and every process,
-# but with the file system read-only and only the capabilities for reading.
+# but with the file system read-only and only the capabilities for reading
+# and for watching programs start through eBPF.
 [Unit]
 Description=ids host agent
 Documentation=https://github.com/justcompile/ids
@@ -18,6 +19,8 @@ UMask=0077
 
 # Read any file, and see every process's executable and command line.
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_SYS_PTRACE
+# Load the eBPF programs that report programs as they start.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
@@ -37,6 +40,7 @@ MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+SystemCallFilter=bpf
 SystemCallErrorNumber=EPERM
 
 [Install]
