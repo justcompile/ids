@@ -151,6 +151,9 @@ pub mod live {
         }
     }
 
+    /// How long to wait for packets before checking whether to stop.
+    const TIMEOUT_MS: i32 = 250;
+
     pub struct LiveCapture {
         cap: pcap::Capture<pcap::Active>,
         link: LinkType,
@@ -159,14 +162,19 @@ pub mod live {
 
     impl LiveCapture {
         pub fn open(interface: &str, bpf: Option<&str>, promisc: bool, snaplen: i32) -> anyhow::Result<Self> {
+            #[cfg_attr(target_os = "linux", allow(unused_mut))]
             let mut cap = pcap::Capture::from_device(interface)
                 .with_context(|| format!("interface {interface}"))?
                 .promisc(promisc)
                 .snaplen(snaplen)
-                .timeout(250)
+                .timeout(TIMEOUT_MS)
                 .immediate_mode(true)
                 .open()
                 .with_context(|| format!("opening {interface} for capture (live capture needs root: try sudo)"))?;
+            // Linux ignores the timeout while no packets arrive, so there
+            // `wait` limits how long a quiet interface can block.
+            #[cfg(target_os = "linux")]
+            let mut cap = cap.setnonblock().context("making the capture non-blocking")?;
             if let Some(filter) = bpf.filter(|f| !f.trim().is_empty()) {
                 cap.filter(filter, true).with_context(|| format!("invalid BPF filter '{filter}'"))?;
             }
@@ -176,6 +184,19 @@ pub mod live {
             };
             Ok(LiveCapture { cap, link, interface: interface.to_string() })
         }
+
+        /// Waits a moment for more packets, after none were ready.
+        #[cfg(target_os = "linux")]
+        fn wait(&self) {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd { fd: self.cap.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            // SAFETY: `fd` is one valid pollfd, and the capture keeps its descriptor open.
+            unsafe { libc::poll(&mut fd, 1, TIMEOUT_MS) };
+        }
+
+        /// The read itself waited for packets.
+        #[cfg(not(target_os = "linux"))]
+        fn wait(&self) {}
 
         /// Captures until `stop` is set, calling `f` for each decoded packet.
         pub fn run(&mut self, stop: &AtomicBool, mut f: impl FnMut(Packet)) -> anyhow::Result<CaptureStats> {
@@ -196,7 +217,7 @@ pub mod live {
                             None => stats.skipped += 1,
                         }
                     }
-                    Err(pcap::Error::TimeoutExpired) => continue,
+                    Err(pcap::Error::TimeoutExpired) => self.wait(),
                     Err(e) => return Err(e).context("capture failed"),
                 }
             }

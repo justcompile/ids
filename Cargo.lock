@@ -1009,6 +1009,7 @@ dependencies = [
  "hex",
  "ids-core",
  "jiff",
+ "libc",
  "pcap",
  "pcap-file",
  "serde",
