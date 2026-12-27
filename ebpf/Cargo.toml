@@ -1,0 +1,28 @@
+[package]
+name = "ids-ebpf"
+description = "Kernel side of ids's eBPF process monitor"
+version = "0.0.0"
+edition = "2021"
+license = "MIT OR GPL-2.0-only"
+publish = false
+
+[dependencies]
+# The release that goes with aya 0.14 in crates/ids-host: upgrade them
+# together, then `make ebpf`.
+aya-ebpf = "=0.2.1"
+
+[[bin]]
+name = "ids-process"
+path = "src/main.rs"
+
+[profile.release]
+debug = false
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = 3
+
+[profile.dev]
+panic = "abort"
+
+[workspace]

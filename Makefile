@@ -19,7 +19,7 @@ FUZZ_CARGO   := cargo +nightly fuzz
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e soak bench fmt fmt-check clippy lint check \
-        rules-check fuzz fuzz-build fuzz-all fuzz-check fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install install-systemd \
+        rules-check fuzz fuzz-build fuzz-all fuzz-check fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install install-systemd ebpf \
         uninstall clean linux linux-test
 
 help: ## Show this help
@@ -40,6 +40,11 @@ build-nopcap: ## Build without libpcap (offline analysis only)
 linux: ## Build for any Linux with glibc 2.28+, in a container (target/linux/ids)
 	$(CONTAINER) run --rm --security-opt label=disable -v "$(CURDIR)":/src docker.io/library/almalinux:8 \
 		/src/packaging/build-linux.sh
+
+ebpf: ## Rebuild the committed eBPF object from ebpf/, in a container
+	$(CONTAINER) run --rm --security-opt label=disable -v "$(CURDIR)":/src docker.io/library/debian:12 bash -c \
+		'apt-get update -qq && apt-get install -qq -y --no-install-recommends curl ca-certificates zstd gcc libc6-dev >/dev/null \
+		&& /src/packaging/build-ebpf.sh'
 
 linux-test: ## Run target/linux/ids on each supported distribution
 	@set -e; for image in $(DISTROS); do \

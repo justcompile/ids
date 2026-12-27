@@ -84,6 +84,30 @@ jobs:
           echo "alerts: $n"
           test "$n" -ge 20
 
+  ebpf:
+    name: eBPF
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The object is committed, so building ids needs no nightly Rust or
+      # bpf-linker. Check it is what ebpf/ builds.
+      - name: Rebuild the eBPF object
+        run: packaging/build-ebpf.sh
+        env:
+          EBPF_WORK: ${{ runner.temp }}/ebpf
+      - name: Compare it with the committed one
+        run: |
+          if ! git diff --quiet -- crates/ids-host/bpf/process.o; then
+            echo "::error file=crates/ids-host/bpf/process.o::differs from what ebpf/ builds: run make ebpf and commit the result"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Load it into this kernel, as root
+        run: cargo --locked test -p ids-host -- --ignored ebpf
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+
   linux-release:
     name: Linux release build (${{ matrix.arch }})
     strategy:

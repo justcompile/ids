@@ -77,7 +77,7 @@ The agent watches the following:
 - **File integrity:** SHA-256, mode and ownership of `/etc/passwd`, `/etc/sudoers`, `~/.ssh`, and similar files. As root on Linux, `~/` covers every account's home directory. On its first run it records a silent baseline.
 - **Persistence locations:** LaunchAgents and LaunchDaemons on macOS; cron, systemd units and `rc.local` on Linux.
 - **Authentication logs:** on Linux with systemd, the journal (`journalctl`), so it works on systems that write no log files, such as a default Debian 12 or Amazon Linux 2023. A login counts only when the journal shows it came from the real sshd (running as root), sudo or su (their executable in `/usr/bin` or similar): anyone can write a fake sshd line with `logger`. Without systemd, or with `journal = false` in `[agent.logs]`, it follows `/var/log/auth.log` or `/var/log/secure`. If there is neither, it warns that logins are not monitored. On macOS it reads `log stream` for sshd, sudo, su and Screen Sharing.
-- **New processes:** command lines are checked against host rules such as reverse shells, download-and-execute, and disabling security controls.
+- **New processes:** command lines are checked against host rules such as reverse shells, download-and-execute, and disabling security controls. On Linux, as root, the kernel reports every program as it starts, through eBPF, so even one that runs for a millisecond is seen with its arguments. Elsewhere, or with `ebpf = false` in `[agent.process]`, the process table is read every 2 s.
 
 ### All in one process
 
@@ -116,7 +116,7 @@ The script installs the binary in `/usr/local/bin` (a second argument changes th
 | Unit | Runs as | Can |
 |---|---|---|
 | `ids-sensor@IFACE` | `ids` | capture packets (`CAP_NET_RAW`), nothing else |
-| `ids-agent` | root | read every file and process (`CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`); the file system is read-only to it |
+| `ids-agent` | root | read every file and process (`CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`), and watch programs start through eBPF (`CAP_BPF`, `CAP_PERFMON`); the file system is read-only to it |
 | `ids-server` | `ids` | listen on `server.listen` (a port below 1024 needs `CAP_NET_BIND_SERVICE` added) |
 
 - **Where things are kept:** each unit keeps its alerts, baselines and downloaded threat lists in its own `/var/lib/ids/<unit>/` (`sensor-eth0`, `agent`, `server`), readable by its user only. Alerts are also in the journal: `journalctl -u ids-agent`.
@@ -322,7 +322,8 @@ Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow 
 - **Short captures hide payloads.** Packets cut by a small snaplen (`tcpdump -s 96`, or a low `sensor.snaplen`) are still analysed for scans, floods, beacons and volume, but content, HTTP and DNS rules only see the bytes that were captured.
 - **Streams are inspected in part.** `content` and `regex` rules find matches split over TCP segments, in any order, up to 512 bytes either side of a join. `http` rules see whole requests, including pipelined ones: headers up to 16 KB and the first 8 KB of a body, with chunks put together. Responses are not collected, compressed bodies are not unpacked, and HTTP/2 without TLS is not parsed. Where a segment resends bytes with different content, the first version is the one followed; `BHV-TCP-OVERLAP` reports it if the difference is in the last 512 bytes of the stream.
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
-- **Process monitoring polls the process table** (every 2 s by default), so very short-lived processes can be missed. eBPF on Linux or EndpointSecurity on macOS would close this gap; `ids-host` is structured to add either as another event source.
+- **Without eBPF, process monitoring polls** the process table every 2 s, so programs that run for less than that can be missed. That is the case on macOS, on Linux kernels without what it needs (5.8 or later, with BTF; Rocky 8 and Amazon Linux 2 are not supported), and when the agent is not root.
+- **Command lines are cut at 4 KB** (with `...` at the end) when eBPF reports them. A program that exits within a few milliseconds and was started by path relative to the current directory, or by `fexecve`, is reported with the path as given (`./x`, `/dev/fd/3`) rather than the full one.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
 
 ## Development
@@ -347,11 +348,17 @@ Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live cap
 
 The included libpcap does not get the distribution's security updates; its version is set in `packaging/build-linux.sh`.
 
+### eBPF
+
+The kernel side of the process monitor is in `ebpf/`, a separate crate built for the BPF target. Its compiled object, `crates/ids-host/bpf/process.o` (5 KB), is committed, so building ids needs only stable Rust. After changing `ebpf/`, run `make ebpf`, which builds it in a Debian container with a pinned nightly Rust and bpf-linker, and commit the object with the change. CI rebuilds it and fails if the two differ, then loads it into the runner's kernel as root.
+
+The same object serves x86_64 and arm64 and every kernel since 5.8. Where the kernel keeps the few fields it reads (in `task_struct`, `mm_struct` and `linux_binprm`) differs between kernels, so ids looks them up in the kernel's BTF (`/sys/kernel/btf/vmlinux`) when loading it. The kernel only lets GPL-compatible programs read process memory, so `ebpf/` is licensed MIT or GPL-2.0, and the object declares `Dual MIT/GPL`.
+
 ### Continuous integration
 
 | Workflow | Runs on | What it does |
 |---|---|---|
-| `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, a build plus smoke test without libpcap, and the Linux release build run on every supported distribution (x86_64 and arm64) |
+| `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, a build plus smoke test without libpcap, the eBPF object rebuilt, compared with the committed one and loaded, and the Linux release build run on every supported distribution (x86_64 and arm64) |
 | `fuzz.yml` | changes to `crates/`, `fuzz/` or `rules/`; nightly | On changes, builds every fuzz target and runs it over its seeds (`make fuzz-check`). Nightly, fuzzes every target for 10 minutes in parallel, continuing from the inputs earlier nights found (kept in the Actions cache). Crashing inputs are uploaded as an artifact |
 | `security.yml` | dependency changes, Mondays | `cargo audit` against the RustSec advisory database |
 | `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64, Linux arm64 and macOS arm64 archives with checksums, publishes a GitHub release |
