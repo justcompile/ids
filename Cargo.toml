@@ -20,7 +20,7 @@ thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 yaml_serde = "0.10"
-toml = "0.8"
+toml = "1.2"
 jiff = { version = "1", default-features = false, features = ["std"] }
 regex = "1"
 memchr = "2"
@@ -29,11 +29,11 @@ uuid = { version = "1", features = ["v4", "serde"] }
 crossbeam-channel = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-etherparse = "0.16"
+etherparse = "0.21"
 pcap-file = "3.0"
 pcap = "2"
 sysinfo = "0.40"
-walkdir = "2"
+walkdir = "3"
 sha2 = "0.11"
 hex = "0.4"
 # Already built for rustls (ureq); used to read QUIC Initial packets.
@@ -47,7 +47,7 @@ clap = { version = "4", features = ["derive", "env"] }
 ctrlc = "3"
 libc = "0.2"
 signal-hook = "0.4"
-gethostname = "0.5"
+gethostname = "1.1"
 tempfile = "3"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
