@@ -47,7 +47,7 @@ clap = { version = "4", features = ["derive", "env"] }
 ctrlc = "3"
 libc = "0.2"
 signal-hook = "0.4"
-gethostname = "0.5"
+gethostname = "1.1"
 tempfile = "3"
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
