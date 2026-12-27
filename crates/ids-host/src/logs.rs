@@ -4,6 +4,7 @@ use crossbeam_channel::Sender;
 use ids_core::{AuthOutcome, HostEvent};
 use jiff::Timestamp;
 use regex::Regex;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::net::IpAddr;
@@ -25,26 +26,52 @@ struct Pattern {
     re: Regex,
     service: &'static str,
     outcome: AuthOutcome,
+    /// Sums up a login attempt that may have been counted already, by an
+    /// earlier line of the same process.
+    summary: bool,
 }
 
 fn patterns() -> &'static [Pattern] {
     static P: OnceLock<Vec<Pattern>> = OnceLock::new();
     P.get_or_init(|| {
-        let p = |re: &str, service, outcome| Pattern { re: Regex::new(re).expect("auth regex"), service, outcome };
+        let p = |re: &str, service, outcome| Pattern {
+            // OpenSSH 9.8 and later log from a process per connection.
+            re: Regex::new(&re.replace("SSHD", r"sshd(?:-session|-auth)?(?:\[\d+\])?")).expect("auth regex"),
+            service,
+            outcome,
+            summary: false,
+        };
+        let summary = |re, service| Pattern { summary: true, ..p(re, service, AuthOutcome::Failure) };
         vec![
             // OpenSSH. "Invalid user" is logged before "Failed password for
             // invalid user", so only the former is counted.
-            p(r"sshd(?:\[\d+\])?: Invalid user (?P<user>\S*) from (?P<ip>\S+)", "sshd", AuthOutcome::Failure),
+            // The name is whatever the client sent, even "x from 1.2.3.4",
+            // so the address is the last one.
+            p(r"SSHD: Invalid user (?P<user>.*) from (?P<ip>\S+)(?: port \d+)?\s*$", "sshd", AuthOutcome::Failure),
             p(
-                r"sshd(?:\[\d+\])?: Failed (?:password|publickey|keyboard-interactive/pam|none) for (?P<user>(?:[^i]|i[^n]|in[^v])\S*) from (?P<ip>\S+)",
+                r"SSHD: Failed (?:password|publickey|keyboard-interactive/pam|none) for (?P<user>(?:[^i]|i[^n]|in[^v])\S*) from (?P<ip>\S+)",
                 "sshd",
                 AuthOutcome::Failure,
             ),
-            p(r"sshd(?:\[\d+\])?: Accepted \S+ for (?P<user>\S+) from (?P<ip>\S+)", "sshd", AuthOutcome::Success),
-            p(r"sshd(?:\[\d+\])?: Disconnecting authenticating user (?P<user>\S+) (?P<ip>\S+) port \d+: Too many authentication failures", "sshd", AuthOutcome::Failure),
+            p(r"SSHD: Accepted \S+ for (?P<user>\S+) from (?P<ip>\S+)", "sshd", AuthOutcome::Success),
+            // Refused keys are only logged like this, so on a server without
+            // passwords it is the one trace of guessing at a real account.
+            summary(
+                r"SSHD: (?:Connection (?:closed|reset) by|Disconnected from|Disconnecting) authenticating user (?P<user>\S+) (?P<ip>\S+) port \d+",
+                "sshd",
+            ),
             // sudo / su
             p(r"sudo(?:\[\d+\])?:\s+(?P<user>\S+) : (?:\d+ )?incorrect password attempts?", "sudo", AuthOutcome::Failure),
-            p(r"su(?:\[\d+\])?: (?:FAILED su for \S+ by (?P<user>\S+)|FAILED SU \(to \S+\) (?P<user2>\S+))", "su", AuthOutcome::Failure),
+            // Debian logs both of these to auth.log. Red Hat logs the first to
+            // `secure` and the second to `messages`.
+            summary(
+                r"su(?:\[\d+\])?: pam_unix\(su(?:-l)?:auth\): authentication failure;.* ruser=(?P<user>\S*)",
+                "su",
+            ),
+            summary(
+                r"su(?:\[\d+\])?: (?:FAILED su for \S+ by (?P<user>\S+)|FAILED SU \(to \S+\) (?P<user2>\S+))",
+                "su",
+            ),
             // macOS Screen Sharing / VNC
             p(
                 r"screensharingd(?:\[\d+\])?: Authentication: FAILED :: User Name: (?P<user>.*?) :: Viewer Address: (?P<ip>\S+)",
@@ -64,33 +91,65 @@ fn patterns() -> &'static [Pattern] {
 /// macOS screen sharing. Works on syslog, journald (`journalctl -o short`)
 /// and macOS `log stream --style syslog` output.
 pub fn parse_auth(line: &str) -> Option<AuthInfo> {
-    for p in patterns() {
-        if let Some(c) = p.re.captures(line) {
-            let user =
-                c.name("user").or_else(|| c.name("user2")).map(|m| m.as_str().to_string()).filter(|u| !u.is_empty());
-            let src_ip = c.name("ip").and_then(|m| m.as_str().parse::<IpAddr>().ok());
-            return Some(AuthInfo { service: p.service.to_string(), outcome: p.outcome, user, src_ip });
-        }
-    }
-    None
+    find_auth(line).map(|(info, _)| info)
 }
 
-/// Turns one log line into events: always a `LogLine`, plus an `Auth` event
-/// when the line is an authentication result.
-pub fn line_events(source: &str, line: &str) -> Vec<HostEvent> {
-    let ts = Timestamp::now();
-    let mut v = vec![HostEvent::LogLine { ts, source: source.to_string(), line: line.to_string() }];
-    if let Some(a) = parse_auth(line) {
-        v.push(HostEvent::Auth {
-            ts,
-            service: a.service,
-            outcome: a.outcome,
-            user: a.user,
-            src_ip: a.src_ip,
-            line: line.to_string(),
-        });
+fn find_auth(line: &str) -> Option<(AuthInfo, &'static Pattern)> {
+    patterns().iter().find_map(|p| {
+        let c = p.re.captures(line)?;
+        let user = c.name("user").or_else(|| c.name("user2")).map(|m| m.as_str().to_string()).filter(|u| !u.is_empty());
+        let src_ip = c.name("ip").and_then(|m| m.as_str().parse::<IpAddr>().ok());
+        Some((AuthInfo { service: p.service.to_string(), outcome: p.outcome, user, src_ip }, p))
+    })
+}
+
+/// The process ID in a syslog line: `su[123]: ...`.
+fn pid(line: &str) -> Option<u32> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"[\w-]\[(\d+)\]:").expect("pid regex"));
+    re.captures(line)?[1].parse().ok()
+}
+
+/// Turns log lines into events.
+#[derive(Default)]
+pub struct LogParser {
+    /// Processes that failed to log someone in, the latest last.
+    failed: VecDeque<(&'static str, u32)>,
+}
+
+const MAX_FAILED: usize = 1000;
+
+impl LogParser {
+    /// Always a `LogLine`, plus an `Auth` event when the line is a new
+    /// authentication result.
+    pub fn events(&mut self, source: &str, line: &str) -> Vec<HostEvent> {
+        let ts = Timestamp::now();
+        let mut v = vec![HostEvent::LogLine { ts, source: source.to_string(), line: line.to_string() }];
+        if let Some((a, _)) = find_auth(line).filter(|(_, p)| self.is_new(p, line)) {
+            v.push(HostEvent::Auth {
+                ts,
+                service: a.service,
+                outcome: a.outcome,
+                user: a.user,
+                src_ip: a.src_ip,
+                line: line.to_string(),
+            });
+        }
+        v
     }
-    v
+
+    fn is_new(&mut self, p: &Pattern, line: &str) -> bool {
+        let Some(pid) = pid(line).filter(|_| p.outcome == AuthOutcome::Failure) else { return true };
+        let process = (p.service, pid);
+        let known = self.failed.contains(&process);
+        if !known {
+            if self.failed.len() >= MAX_FAILED {
+                self.failed.pop_front();
+            }
+            self.failed.push_back(process);
+        }
+        !(known && p.summary)
+    }
 }
 
 /// Follows a log file like `tail -F`: survives rotation and truncation.
@@ -365,11 +424,72 @@ mod tests {
         assert!(parse_auth("kernel: eth0 link up").is_none());
     }
 
+    /// Who failed to log in, according to `log`.
+    fn failures(log: &str) -> Vec<String> {
+        let mut parser = LogParser::default();
+        let events = log.lines().flat_map(|l| parser.events("secure", l));
+        let failed = |e| match e {
+            HostEvent::Auth { service, outcome: AuthOutcome::Failure, user, src_ip, .. } => {
+                Some(format!("{service} {} {}", user.unwrap_or_default(), src_ip.map_or("-".into(), |i| i.to_string())))
+            }
+            _ => None,
+        };
+        events.filter_map(failed).collect()
+    }
+
     #[test]
-    fn line_events_emit_auth() {
-        let evs = line_events("auth.log", "sshd[1]: Failed password for root from 1.2.3.4 port 1 ssh2");
+    fn parses_openssh_9_8_process_names() {
+        // From Rocky Linux 9.9.
+        let user = "Dec 26 23:32:08 host sshd-session[20142]: Invalid user admin9 from 192.168.64.1 port 57379";
+        assert_eq!(failures(user), ["sshd admin9 192.168.64.1"]);
+        let ok =
+            parse_auth("host sshd-session[2]: Accepted password for root from 192.168.64.1 port 57594 ssh2").unwrap();
+        assert_eq!((ok.outcome, ok.user.as_deref()), (AuthOutcome::Success, Some("root")));
+        let forged = "sshd[4]: Invalid user x from 8.8.8.8 port 1 from 192.168.64.1 port 57379";
+        assert_eq!(failures(forged), ["sshd x from 8.8.8.8 port 1 192.168.64.1"]);
+        assert!(parse_auth("host sshd-auth[3]: Failed password for root from 1.2.3.4 port 5 ssh2").is_some());
+    }
+
+    #[test]
+    fn refused_keys_count_once_per_connection() {
+        // Only the last line tells of a refused key.
+        let log = "sshd-session[7]: Connection closed by authenticating user root 192.168.64.1 port 57592 [preauth]\n\
+                   sshd-session[8]: Disconnected from authenticating user root 192.168.64.1 port 57593 [preauth]";
+        assert_eq!(failures(log), ["sshd root 192.168.64.1"; 2]);
+        // Wrong passwords were counted already.
+        let log = "sshd-session[9]: Failed password for bob from 192.168.64.1 port 57554 ssh2\n\
+                   sshd-session[9]: Failed password for bob from 192.168.64.1 port 57554 ssh2\n\
+                   sshd-session[9]: Connection closed by authenticating user bob 192.168.64.1 port 57554 [preauth]";
+        assert_eq!(failures(log).len(), 2);
+        let log = "sshd[5]: Invalid user oracle from 1.2.3.4 port 22\n\
+                   sshd[5]: Connection closed by invalid user oracle 1.2.3.4 port 22 [preauth]";
+        assert_eq!(failures(log), ["sshd oracle 1.2.3.4"]);
+    }
+
+    #[test]
+    fn su_failures_count_once_wherever_they_are_logged() {
+        let pam = "su[20476]: pam_unix(su-l:auth): authentication failure; logname=al uid=1000 euid=0 tty= ruser=al rhost=  user=root";
+        let own = "su[20476]: FAILED SU (to root) al on none";
+        assert_eq!(failures(pam), ["su al -"]);
+        assert_eq!(failures(own), ["su al -"]);
+        assert_eq!(failures(&format!("{pam}\n{own}")), ["su al -"]);
+    }
+
+    #[test]
+    fn remembered_processes_are_bounded() {
+        let mut parser = LogParser::default();
+        for pid in 0..5000 {
+            parser.events("secure", &format!("sshd[{pid}]: Failed password for root from 1.2.3.4 port 1 ssh2"));
+        }
+        assert_eq!(parser.failed.len(), MAX_FAILED);
+    }
+
+    #[test]
+    fn a_line_becomes_a_log_event_and_an_auth_event() {
+        let mut parser = LogParser::default();
+        let evs = parser.events("auth.log", "sshd[1]: Failed password for root from 1.2.3.4 port 1 ssh2");
         assert_eq!(evs.len(), 2);
-        assert_eq!(line_events("auth.log", "hello").len(), 1);
+        assert_eq!(parser.events("auth.log", "hello").len(), 1);
     }
 
     #[test]

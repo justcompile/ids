@@ -74,7 +74,7 @@ sudo ids agent    # root lets it read /etc/sudoers, /var/log/auth.log, all proce
 
 The agent watches the following:
 
-- **File integrity:** SHA-256, mode and ownership of `/etc/passwd`, `/etc/sudoers`, `~/.ssh`, and similar files. On its first run it records a silent baseline.
+- **File integrity:** SHA-256, mode and ownership of `/etc/passwd`, `/etc/sudoers`, `~/.ssh`, and similar files. As root on Linux, `~/` covers every account's home directory. On its first run it records a silent baseline.
 - **Persistence locations:** LaunchAgents and LaunchDaemons on macOS; cron, systemd units and `rc.local` on Linux.
 - **Authentication logs:** `/var/log/auth.log` and `/var/log/secure` on Linux. On macOS it reads `log stream` for sshd, sudo, su and Screen Sharing.
 - **New processes:** command lines are checked against host rules such as reverse shells, download-and-execute, and disabling security controls.

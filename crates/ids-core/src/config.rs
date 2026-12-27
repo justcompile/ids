@@ -431,6 +431,8 @@ pub struct FimConfig {
     pub enabled: bool,
     pub interval_secs: u64,
     /// Files/directories whose integrity is checked (category "integrity").
+    /// As root on Linux, `~/` here and in `persistence_paths` stands for
+    /// every account's home directory.
     pub paths: Vec<PathBuf>,
     /// Autostart locations (category "persistence", higher severity).
     pub persistence_paths: Vec<PathBuf>,
@@ -486,6 +488,9 @@ impl Default for FimConfig {
                     "/etc/cron.d",
                     "/etc/cron.daily",
                     "/etc/cron.hourly",
+                    "/etc/cron.weekly",
+                    "/etc/cron.monthly",
+                    "/etc/anacrontab",
                     "/var/spool/cron",
                     "/etc/systemd/system",
                     "/lib/systemd/system",
