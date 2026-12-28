@@ -64,6 +64,18 @@ Live capture needs root, or read access to `/dev/bpf*` on macOS.
 ids interfaces                                # list capture interfaces
 sudo ids sensor -i en0                        # alerts to console + alerts.jsonl
 sudo ids sensor -i eth0 --bpf "not port 22"   # with a capture filter
+sudo ids sensor -i eth0,docker0,'br-*'        # several interfaces
+```
+
+On a container host, traffic between containers stays on their bridge (`docker0`, `br-…`, `podman0`, `cni0`) and never reaches `eth0`, so capture there too. `-i` takes several names, separated by commas or repeated, as does `interface = [...]` in `[sensor]`. A name with `*` or `?` is a pattern, and also matches interfaces created later. The sensor looks for new ones every 10 s, and opens a named interface again if it goes away and comes back (`docker0` while Docker restarts). Patterns skip the loopback and pseudo-interfaces such as `any`; name those to capture them.
+
+A packet seen on several interfaces, such as a container's veth and its bridge, is analysed once: copies seen on another interface within 50 ms are left out. `[sensor.filters]` sets a capture filter for some interfaces in place of `bpf`, by name or pattern:
+
+```toml
+[sensor]
+interface = ["eth0", "br-*"]
+[sensor.filters]
+"br-*" = "not port 53"
 ```
 
 On Linux the sensor also names the process on its own host behind each TCP connection it makes. The process ID, name, executable, user, systemd unit and container are added to network alerts as `process`:
@@ -114,20 +126,21 @@ Forwarders send alerts in batches and a heartbeat with engine statistics every 1
 make linux                                        # or download a release binary
 sudo packaging/install-systemd.sh target/linux/ids
 sudoedit /etc/ids/ids.toml                        # HOME_NET at least
-sudo systemctl enable --now ids-sensor@eth0       # one per interface
+sudo systemctl enable --now ids-sensor@eth0       # sensor on eth0, or:
+sudo systemctl enable --now ids-sensor            # on [sensor] interface = [...]
 sudo systemctl enable --now ids-agent
 sudo systemctl enable --now ids-server            # dashboard and collector
 ```
 
-The script installs the binary in `/usr/local/bin` (a second argument changes the prefix). It also installs the rules in `/etc/ids/rules`, and `/etc/ids/ids.toml` if there is none (mode `0640`, group `ids`, because it may hold tokens). Finally it creates an `ids` system user and installs the three units. Running it again upgrades the binary, units and shipped rules; your own rule files and config are kept.
+The script installs the binary in `/usr/local/bin` (a second argument changes the prefix). It also installs the rules in `/etc/ids/rules`, and `/etc/ids/ids.toml` if there is none (mode `0640`, group `ids`, because it may hold tokens). Finally it creates an `ids` system user and installs the units. Running it again upgrades the binary, units and shipped rules; your own rule files and config are kept.
 
 | Unit | Runs as | Can |
 |---|---|---|
-| `ids-sensor@IFACE` | `ids` | capture packets (`CAP_NET_RAW`), and see which process makes each connection through eBPF (`CAP_BPF`, `CAP_PERFMON`) |
+| `ids-sensor@IFACE`, `ids-sensor` | `ids` | capture packets (`CAP_NET_RAW`), and see which process makes each connection through eBPF (`CAP_BPF`, `CAP_PERFMON`) |
 | `ids-agent` | root | read every file and process (`CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`), and watch programs start through eBPF (`CAP_BPF`, `CAP_PERFMON`); the file system is read-only to it |
 | `ids-server` | `ids` | listen on `server.listen` (a port below 1024 needs `CAP_NET_BIND_SERVICE` added) |
 
-- **Where things are kept:** each unit keeps its alerts, baselines and downloaded threat lists in its own `/var/lib/ids/<unit>/` (`sensor-eth0`, `agent`, `server`), readable by its user only. Alerts are also in the journal: `journalctl -u ids-agent`.
+- **Where things are kept:** each unit keeps its alerts, baselines and downloaded threat lists in its own `/var/lib/ids/<unit>/` (`sensor-eth0`, `sensor`, `agent`, `server`), readable by its user only. Alerts are also in the journal: `journalctl -u ids-agent`.
 - **Hardening:** `ProtectSystem=strict`, a system-call filter, no new privileges. `systemd-analyze security` rates each unit "OK" (1.5 to 2.6), and they run under SELinux on Rocky 9 without denials.
 - **Changes:** `systemctl reload` applies rule and suppression changes; other config changes need `systemctl restart`.
 
@@ -336,6 +349,7 @@ Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow 
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
 - **Without eBPF, process monitoring polls** the process table every 2 s, so programs that run for less than that can be missed. That is the case on macOS, on Linux kernels without what it needs (5.8 or later, with BTF; Rocky 8 and Amazon Linux 2 are not supported), and when the agent is not root.
 - **Command lines are cut at 4 KB** (with `...` at the end) when eBPF reports them. A program that exits within a few milliseconds and was started by path relative to the current directory, or by `fexecve`, is reported with the path as given (`./x`, `/dev/fd/3`) rather than the full one.
+- **Traffic translated between two captured interfaces is analysed twice.** A container's connection to the outside is seen on its bridge with the container's address, and on `eth0` with the host's, so an alert can come from each. Copies are only recognised when the addresses match. A filter on the bridge such as `"br-*" = "src net 172.16.0.0/12 and dst net 172.16.0.0/12"` limits it to traffic between containers. The `any` pseudo-interface sees a packet once for each interface it crosses, and those copies are not recognised either.
 - **Only outgoing TCP connections are attributed** to a process in network alerts. UDP traffic (DNS, QUIC) and connections made to the host carry no `process`. A connection that started before the sensor carries none either.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
 

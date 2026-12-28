@@ -62,7 +62,7 @@ The order agreed for Linux, and what is already decided:
 1. ~~**systemd unit.**~~ Done: `packaging/systemd/` (sensor per interface, agent, server), `packaging/install-systemd.sh`, private state directories, and alert logs and baselines created owner-only. Tested on Debian 12 and Rocky 9 (SELinux enforcing).
 2. ~~**eBPF process events.**~~ Done; see above.
 3. ~~**eBPF connection events.**~~ Done; see above. Not yet: UDP and incoming connections, and connection events for host rules (an agent `HostEvent` per connection).
-4. **Capture on several interfaces.** On container hosts, traffic between containers never reaches `eth0`.
+4. ~~**Capture on several interfaces.**~~ Done; see above.
 
 Also open: the collector's list of remote sensors (`ServerState.sensors`) has no cap.
 
@@ -75,7 +75,7 @@ Also open: the collector's list of remote sensors (`ServerState.sensors`) has no
 - [x] **journald reader** (S). Logins from the systemd journal (`journal = "auto"`), so Debian 12 and Amazon Linux 2023, which write no `auth.log` or `secure` by default, are covered.
 - [x] **eBPF process events** (M). Every program as it starts, with its arguments, instead of a poll every 2 s; polling where eBPF is not available.
 - [x] **eBPF connection events** (M). The sensor names the process, user, systemd unit and container behind each outgoing TCP connection in network alerts (`[sensor] processes`). Containers on a bridge network are matched by remote address and time (`translated`). Tested on Debian 12 and Rocky 9, with podman.
-- [ ] **Capture on several interfaces** (M). On a container host, traffic between containers never reaches `eth0`.
+- [x] **Capture on several interfaces** (M). `interface = ["eth0", "br-*"]` or `-i eth0,docker0`, with patterns matching interfaces as they appear, per-interface filters, copies seen on two interfaces left out, and an `ids-sensor` unit for the config's list. Tested on Rocky 9 with podman.
 - [x] **systemd units** (S). `ids-sensor@IFACE`, `ids-agent` and `ids-server` in `packaging/systemd/`, hardened (`systemd-analyze security` 1.5–2.6), installed by `packaging/install-systemd.sh`.
 - [ ] **Packages and a container image** (M). `.deb` and `.rpm` with the units (in `/usr/lib/systemd/system`, the binary in `/usr/bin`), and a Dockerfile (sensor with `--net=host`).
 - [ ] **eBPF file events** (M). Immediate file integrity events that name the process, keeping the scan as a periodic reconciliation. Replaces inotify where available.

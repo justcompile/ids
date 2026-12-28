@@ -30,7 +30,8 @@ const ARGS_LEN: usize = 4096;
 const EXEC_LEN: usize = ARGS_AT + ARGS_LEN;
 
 /// A field a program reads: the global it reads the offset from, the
-/// structure, the field (a path, as in [`Btf::member`]) and its size.
+/// structure, the field (a path, as in [`Btf::member`], or several
+/// separated by `|` where kernels named it differently) and its size.
 pub(crate) type Field = (&'static str, &'static str, &'static str, usize);
 
 const KERNEL_FIELDS: [Field; 6] = [
@@ -71,7 +72,10 @@ impl Attached {
         let btf = Btf::parse(&raw).context("the kernel's BTF")?;
         let mut offsets: Vec<(&str, u32)> = Vec::new();
         for (global, strukt, member, size) in fields {
-            match btf.member(strukt, member)? {
+            let mut names = member.split('|');
+            let first = btf.member(strukt, names.next().unwrap_or_default());
+            let found = names.fold(first, |found, name| found.or_else(|e| btf.member(strukt, name).map_err(|_| e)));
+            match found? {
                 (offset, found) if found == *size => offsets.push((global, offset)),
                 (_, found) => anyhow::bail!("{strukt}.{member} is {found} bytes, not {size}"),
             }

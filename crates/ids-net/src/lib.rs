@@ -4,6 +4,7 @@
 
 pub mod capture;
 pub mod decode;
+pub mod dedup;
 pub mod dns;
 pub mod flow;
 pub mod http;

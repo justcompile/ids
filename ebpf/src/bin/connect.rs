@@ -65,9 +65,11 @@ pub struct Conn {
     /// change.
     exe: [u8; EXE_LEN],
     /// The name of its cgroup, such as `nginx.service` or
-    /// `docker-<id>.scope`: the cgroup may be gone before ids can find it
-    /// by its id.
+    /// `docker-<id>.scope`, and of the cgroup above, as podman puts a
+    /// container's processes in `libpod-<id>.scope/container`: the cgroup
+    /// may be gone before ids can find it by its id.
     group: [u8; NAME_LEN],
+    parent_group: [u8; NAME_LEN],
 }
 
 #[map]
@@ -119,6 +121,9 @@ static CSS_SET_DFL_CGRP: u32 = 0;
 static CGROUP_KN: u32 = 0;
 #[unsafe(no_mangle)]
 static KERNFS_NODE_NAME: u32 = 0;
+/// `kernfs_node.parent` (`__parent` since Linux 6.15).
+#[unsafe(no_mangle)]
+static KERNFS_NODE_PARENT: u32 = 0;
 
 /// `inet_sock_set_state(const struct sock *sk, int oldstate, int newstate)`.
 #[raw_tracepoint(tracepoint = "inet_sock_set_state")]
@@ -163,6 +168,7 @@ pub fn ids_connect(ctx: RawTracePointContext) -> i32 {
         (*ev).comm = [0; 16];
         (*ev).exe = [0; EXE_LEN];
         (*ev).group = [0; NAME_LEN];
+        (*ev).parent_group = [0; NAME_LEN];
         (*ev).saddr = [0; 16];
         (*ev).daddr = [0; 16];
         let family = field::<u16>(sk, get(&SK_FAMILY)).unwrap_or(0);
@@ -205,7 +211,7 @@ unsafe fn exe_name(ev: *mut Conn) -> Result<(), i32> {
     Ok(())
 }
 
-/// `current->cgroups->dfl_cgrp->kn->name`.
+/// `current->cgroups->dfl_cgrp->kn->name`, and `kn->parent->name`.
 unsafe fn cgroup_name(ev: *mut Conn) -> Result<(), i32> {
     unsafe {
         let set: u64 = field(bpf_get_current_task(), get(&TASK_CGROUPS))?;
@@ -213,6 +219,15 @@ unsafe fn cgroup_name(ev: *mut Conn) -> Result<(), i32> {
         let kn: u64 = field(cgroup, get(&CGROUP_KN))?;
         let name: u64 = field(kn, get(&KERNFS_NODE_NAME))?;
         gen::bpf_probe_read_kernel_str((*ev).group.as_mut_ptr() as *mut c_void, NAME_LEN as u32, name as *const c_void);
+        let parent: u64 = field(kn, get(&KERNFS_NODE_PARENT))?;
+        if parent != 0 {
+            let name: u64 = field(parent, get(&KERNFS_NODE_NAME))?;
+            gen::bpf_probe_read_kernel_str(
+                (*ev).parent_group.as_mut_ptr() as *mut c_void,
+                NAME_LEN as u32,
+                name as *const c_void,
+            );
+        }
     }
     Ok(())
 }

@@ -1,4 +1,5 @@
 # Network sensor on one interface: systemctl enable --now ids-sensor@eth0
+# For several, see ids-sensor.service.
 # Runs as the unprivileged ids user, able to capture packets and to load the
 # eBPF program that names the process behind each connection.
 [Unit]

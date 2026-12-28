@@ -27,7 +27,8 @@ const EXE_AT: usize = 88;
 const EXE_LEN: usize = 64;
 const GROUP_AT: usize = EXE_AT + EXE_LEN;
 const GROUP_LEN: usize = 64;
-const CONN_LEN: usize = GROUP_AT + GROUP_LEN;
+const PARENT_AT: usize = GROUP_AT + GROUP_LEN;
+const CONN_LEN: usize = PARENT_AT + GROUP_LEN;
 
 /// Closed connections are remembered this long: some alerts come later
 /// (a beacon is found after many connections).
@@ -47,7 +48,8 @@ pub enum ConnEvent {
         pid: u32,
         uid: u32,
         cgroup: u64,
-        /// The cgroup's own name, the last part of its path.
+        /// The last parts of the cgroup's path, such as
+        /// `system.slice/nginx.service`.
         group: String,
         comm: String,
         exe: String,
@@ -89,7 +91,14 @@ impl ConnEvent {
                 pid: u32_at(4),
                 uid: u32_at(8),
                 cgroup: u64_at(24),
-                group: c_str(&data[GROUP_AT..GROUP_AT + GROUP_LEN]),
+                group: {
+                    let (leaf, parent) = (c_str(&data[GROUP_AT..PARENT_AT]), c_str(&data[PARENT_AT..CONN_LEN]));
+                    if parent.is_empty() || leaf.is_empty() {
+                        leaf
+                    } else {
+                        format!("{parent}/{leaf}")
+                    }
+                },
                 comm: c_str(&data[COMM_AT..COMM_AT + 16]),
                 exe: c_str(&data[EXE_AT..EXE_AT + EXE_LEN]),
                 local: local?,
@@ -318,7 +327,7 @@ impl ConnTable {
 struct Cgroups {
     root: PathBuf,
     paths: HashMap<u64, String>,
-    /// The groups' own names.
+    /// The last two parts of the groups' paths, as the kernel names them.
     names: std::collections::HashSet<String>,
     last_scan: Option<Instant>,
 }
@@ -357,9 +366,15 @@ impl Cgroups {
             let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
             let Ok(rel) = entry.path().strip_prefix(&self.root) else { continue };
             self.paths.insert(meta.ino(), format!("/{}", rel.to_string_lossy()));
-            self.names.insert(entry.file_name().to_string_lossy().into_owned());
+            self.names.insert(last_two(rel));
         }
     }
+}
+
+/// `system.slice/nginx.service` for `/system.slice/nginx.service`.
+fn last_two(path: &std::path::Path) -> String {
+    let parts: Vec<_> = path.iter().map(|p| p.to_string_lossy()).collect();
+    parts[parts.len().saturating_sub(2)..].join("/")
 }
 
 /// The systemd unit and the container a control group belongs to, such as
@@ -444,7 +459,7 @@ mod monitor {
 
     static OBJECT: &[u8] = aya::include_bytes_aligned!(concat!(env!("CARGO_MANIFEST_DIR"), "/bpf/connect.o"));
 
-    const FIELDS: [Field; 16] = [
+    const FIELDS: [Field; 17] = [
         ("SK_FAMILY", "sock", "__sk_common.skc_family", 2),
         ("SK_PROTOCOL", "sock", "sk_protocol", 2),
         ("SK_NUM", "sock", "__sk_common.skc_num", 2),
@@ -461,6 +476,7 @@ mod monitor {
         ("CSS_SET_DFL_CGRP", "css_set", "dfl_cgrp", 8),
         ("CGROUP_KN", "cgroup", "kn", 8),
         ("KERNFS_NODE_NAME", "kernfs_node", "name", 8),
+        ("KERNFS_NODE_PARENT", "kernfs_node", "parent|__parent", 8),
     ];
 
     /// Keeps a [`ConnTable`] up to date from the kernel, on its own thread.
@@ -539,6 +555,7 @@ mod tests {
         d[COMM_AT..COMM_AT + 4].copy_from_slice(b"curl");
         d[EXE_AT..EXE_AT + 4].copy_from_slice(b"curl");
         d[GROUP_AT..GROUP_AT + 9].copy_from_slice(b"x.service");
+        d[PARENT_AT..PARENT_AT + 12].copy_from_slice(b"system.slice");
         d
     }
 
@@ -556,7 +573,7 @@ mod tests {
                 pid: 4242,
                 uid: 1000,
                 cgroup: 77,
-                group: "x.service".into(),
+                group: "system.slice/x.service".into(),
                 comm: "curl".into(),
                 exe: "curl".into(),
                 local: sa("10.0.0.5:0"),
@@ -725,6 +742,9 @@ mod tests {
             (&format!("/docker/{id}"), None, Some("3f2a1b2c3d4e")),
             (&format!("/system.slice/docker-{id}.scope/init.scope"), None, Some("3f2a1b2c3d4e")),
             ("/", None, None),
+            // As the kernel names a group the scan has not found.
+            (&format!("libpod-{id}.scope/container"), None, Some("3f2a1b2c3d4e")),
+            ("system.slice/nginx.service", Some("nginx.service"), None),
         ];
         for (path, unit, container) in cases {
             let (u, c) = unit_and_container(path);
@@ -764,13 +784,15 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("system.slice/nginx.service")).unwrap();
         let ino = std::fs::metadata(dir.path().join("system.slice/nginx.service")).unwrap().ino();
         let mut c = Cgroups::new(dir.path().to_path_buf());
-        assert_eq!(c.path(ino, "nginx.service").as_deref(), Some("/system.slice/nginx.service"));
+        assert_eq!(c.path(ino, "system.slice/nginx.service").as_deref(), Some("/system.slice/nginx.service"));
         assert_eq!(c.path(std::fs::metadata(dir.path()).unwrap().ino(), "").as_deref(), Some("/"));
-        assert_eq!(c.path(1, "nginx.service"), None);
+        assert_eq!(c.path(1, "system.slice/nginx.service"), None);
         // A new group, just after a scan: looked for at once, by its name.
         std::thread::sleep(Duration::from_millis(150));
         std::fs::create_dir_all(dir.path().join("system.slice/run-u7.service")).unwrap();
         let ino = std::fs::metadata(dir.path().join("system.slice/run-u7.service")).unwrap().ino();
-        assert_eq!(c.path(ino, "run-u7.service").as_deref(), Some("/system.slice/run-u7.service"));
+        assert_eq!(c.path(ino, "system.slice/run-u7.service").as_deref(), Some("/system.slice/run-u7.service"));
+        assert_eq!(last_two(std::path::Path::new("a/b/c")), "b/c");
+        assert_eq!(last_two(std::path::Path::new("a")), "a");
     }
 }
