@@ -200,6 +200,9 @@ files = ["/var/log/auth.log", "/var/log/secure"]
 # commands = ["log stream --style syslog --predicate 'process == \"sshd\" OR process == \"sudo\"'"]
 commands = []
 from_start = false
+# The position in the journal, kept so that logins logged while the agent was
+# stopped are read when it starts again.
+journal_cursor = "journal-cursor"
 
 [agent.process]
 enabled = true

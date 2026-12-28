@@ -571,6 +571,9 @@ pub struct LogsConfig {
     pub commands: Vec<String>,
     /// Read files from the beginning instead of the end on first open.
     pub from_start: bool,
+    /// Where the position in the journal is kept, so that what was logged
+    /// while the agent was stopped is read when it starts again.
+    pub journal_cursor: PathBuf,
 }
 
 impl Default for LogsConfig {
@@ -584,6 +587,7 @@ impl Default for LogsConfig {
                     "log stream --style syslog --predicate 'process == \"sshd\" OR process == \"sudo\" OR process == \"su\" OR process == \"screensharingd\"'".into(),
                 ],
                 from_start: false,
+                journal_cursor: PathBuf::from("journal-cursor"),
             }
         } else {
             LogsConfig {
@@ -592,6 +596,7 @@ impl Default for LogsConfig {
                 files: AUTH_LOG_FILES.iter().map(PathBuf::from).collect(),
                 commands: vec![],
                 from_start: false,
+                journal_cursor: PathBuf::from("journal-cursor"),
             }
         }
     }
