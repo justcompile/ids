@@ -171,7 +171,8 @@ rules:
     threshold: { count: 1, seconds: 600, track: by_src, type: limit }
 
   - id: NET-1022
-    title: Inbound Telnet connection
+    title: Telnet connection to an internal host
+    description: Telnet sends logins in clear text; from inside the network, it is often lateral movement.
     severity: medium
     tags: [cleartext, lateral-movement, T1021]
     network: { proto: tcp, dst_port: 23, flags: "S", dst_ip: $HOME_NET }
