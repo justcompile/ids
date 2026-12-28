@@ -111,6 +111,9 @@ async fn stream(State(st): State<Arc<ServerState>>) -> Sse<impl Stream<Item = Re
     Sse::new(s).keep_alive(KeepAlive::default())
 }
 
+/// The most a sensor's stats can take, as it is kept for each sensor.
+const MAX_STATS_BYTES: usize = 64 * 1024;
+
 fn authorized(st: &ServerState, headers: &HeaderMap) -> bool {
     let Some(expected) = st.token.as_deref() else { return true };
     let got = headers
@@ -128,6 +131,12 @@ async fn ingest(State(st): State<Arc<ServerState>>, headers: HeaderMap, Json(bat
     }
     if batch.sensor.trim().is_empty() || batch.sensor.len() > 128 {
         return (StatusCode::BAD_REQUEST, "sensor name required (max 128 chars)").into_response();
+    }
+    if batch.role.len() > 32 {
+        return (StatusCode::BAD_REQUEST, "role too long (max 32 chars)").into_response();
+    }
+    if batch.stats.as_ref().is_some_and(|s| serde_json::to_vec(s).map_or(true, |v| v.len() > MAX_STATS_BYTES)) {
+        return (StatusCode::BAD_REQUEST, "stats too large (max 64 KB)").into_response();
     }
     st.touch_sensor(&batch.sensor, &batch.role, batch.stats, false);
     let n = batch.alerts.len();
@@ -209,11 +218,16 @@ mod tests {
             let unauth = ureq::post(&url).send_json(batch());
             let bad = ureq::post(&url).header("Authorization", "Bearer nope").send_json(batch());
             let ok = ureq::post(&url).header("Authorization", "Bearer s3cret").send_json(batch()).unwrap();
-            (error_status(unauth), error_status(bad), ok.status().as_u16())
+            let post =
+                |b: IngestBatch| error_status(ureq::post(&url).header("Authorization", "Bearer s3cret").send_json(b));
+            let long_role = post(IngestBatch { role: "r".repeat(33), ..batch() });
+            let big_stats =
+                post(IngestBatch { stats: Some(serde_json::json!({ "x": "y".repeat(70_000) })), ..batch() });
+            (error_status(unauth), error_status(bad), ok.status().as_u16(), long_role, big_stats)
         })
         .await
         .unwrap();
-        assert_eq!(res, (Some(401), Some(401), 200));
+        assert_eq!(res, (Some(401), Some(401), 200, Some(400), Some(400)));
         assert_eq!(st.total_received(), 1);
 
         let b = base.clone();
