@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Builds the kernel side of the eBPF process monitor (ebpf/) into
-# crates/ids-host/bpf/process.o, which is committed: building ids then
-# needs no nightly Rust or bpf-linker. Run `make ebpf` after changing ebpf/,
-# and commit the object with the change. CI checks the two match.
+# Builds the kernel side of the eBPF monitors (ebpf/) into
+# crates/ids-host/bpf/*.o, which are committed: building ids then needs no
+# nightly Rust or bpf-linker. Run `make ebpf` after changing ebpf/, and
+# commit the objects with the change. CI checks they match.
 #
 # Runs on Linux (x86_64 or arm64) with curl, zstd and a C compiler, as in
 # the container `make ebpf` uses. The same object serves both architectures.
@@ -40,5 +40,7 @@ cd "$src/ebpf"
 RUSTFLAGS="--remap-path-prefix=$src=/ids --remap-path-prefix=$CARGO_HOME=/cargo --remap-path-prefix=$RUSTUP_HOME=/rustup" \
     CARGO_TARGET_DIR="$work/target" \
     cargo "+$NIGHTLY" build --locked --release --target bpfel-unknown-none -Z build-std=core
-install -m 0644 "$work/target/bpfel-unknown-none/release/ids-process" "$src/crates/ids-host/bpf/process.o"
-sha256sum "$src/crates/ids-host/bpf/process.o"
+for name in process connect; do
+    install -m 0644 "$work/target/bpfel-unknown-none/release/ids-$name" "$src/crates/ids-host/bpf/$name.o"
+done
+sha256sum "$src"/crates/ids-host/bpf/*.o

@@ -89,16 +89,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      # The object is committed, so building ids needs no nightly Rust or
-      # bpf-linker. Check it is what ebpf/ builds.
-      - name: Rebuild the eBPF object
+      # The objects are committed, so building ids needs no nightly Rust or
+      # bpf-linker. Check they are what ebpf/ builds.
+      - name: Rebuild the eBPF objects
         run: packaging/build-ebpf.sh
         env:
           EBPF_WORK: ${{ runner.temp }}/ebpf
-      - name: Compare it with the committed one
+      - name: Compare them with the committed ones
         run: |
-          if ! git diff --quiet -- crates/ids-host/bpf/process.o; then
-            echo "::error file=crates/ids-host/bpf/process.o::differs from what ebpf/ builds: run make ebpf and commit the result"
+          for o in crates/ids-host/bpf/*.o; do
+            if ! git diff --quiet -- "$o"; then
+              echo "::error file=$o::differs from what ebpf/ builds: run make ebpf and commit the result"
+              exit 1
+            fi
+          done
+          if [ -n "$(git status --porcelain -- crates/ids-host/bpf)" ]; then
+            echo "::error::make ebpf built objects that are not committed"
             exit 1
           fi
       - uses: dtolnay/rust-toolchain@stable
