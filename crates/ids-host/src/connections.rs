@@ -291,12 +291,25 @@ impl ConnTable {
             // The later of two started at once: ids grow.
             .max_by_key(|(id, c)| (c.started, **id))
             .map(|(_, c)| c.process.clone());
-        found.or_else(|| self.translated(alert, &ends))
+        found.or_else(|| self.redirected(&ends, around)).or_else(|| self.translated(alert, &ends))
+    }
+
+    /// A connection whose remote address was translated on its way, as one
+    /// to a Kubernetes Service, seen going to the pod behind it: the same
+    /// local address and port.
+    fn redirected(&self, ends: &[Ends; 2], around: impl Fn(&Conn) -> bool + Copy) -> Option<AlertProcess> {
+        let found = ends
+            .iter()
+            .filter_map(|&((lip, lport), _)| Some(SocketAddr::new(lip, lport.filter(|p| *p != 0)?)))
+            .flat_map(|local| self.conns.iter().filter(move |(_, c)| c.local == local && around(c)))
+            .max_by_key(|(id, c)| (c.started, **id));
+        found.map(|(_, c)| AlertProcess { translated: true, ..c.process.clone() })
     }
 
     /// A connection whose local address was translated on its way out, as
     /// for a container on a bridge network: the same remote address and
-    /// port around the alert's time, from one process only.
+    /// port around the alert's time, from one process only. Tried last: it
+    /// is a guess.
     fn translated(&self, alert: &Alert, ends: &[Ends; 2]) -> Option<AlertProcess> {
         let ts = alert.timestamp;
         let mut found: Option<&Conn> = None;
@@ -381,13 +394,18 @@ fn last_two(path: &std::path::Path) -> String {
 /// `/system.slice/nginx.service` or
 /// `/system.slice/docker-<64 hex digits>.scope`.
 fn unit_and_container(path: &str) -> (Option<String>, Option<String>) {
-    let is_id = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    let is_id = |s: &str| s.len() == 64 && hex(s);
     let parts = || path.split('/').filter(|p| !p.is_empty());
     // docker-, cri-containerd-, crio-, libpod-<id>.scope; or a directory
     // named by the id (the cgroupfs driver).
     let container = parts().find_map(|part| {
         let id = part.strip_suffix(".scope").and_then(|s| s.rsplit_once('-')).map(|(_, id)| id);
-        id.filter(|id| is_id(id)).or(Some(part).filter(|p| is_id(p))).map(|id| id[..12].to_string())
+        // The kernel's name for a group, cut short (`cri-containerd-` and
+        // 48 digits): its start is the short id.
+        let cut = (part.len() == GROUP_LEN - 1).then(|| part.rsplit_once('-')).flatten().map(|(_, id)| id);
+        let cut = cut.filter(|id| id.len() >= 12 && hex(id));
+        id.filter(|id| is_id(id)).or(cut).or(Some(part).filter(|p| is_id(p))).map(|id| id[..12].to_string())
     });
     // Inside a container, units are the container's own.
     let unit = container
@@ -680,6 +698,23 @@ mod tests {
     }
 
     #[test]
+    fn names_the_process_behind_a_connection_to_a_service() {
+        let t0: Timestamp = "2026-12-28T10:00:00Z".parse().unwrap();
+        let mut t = table();
+        // A pod's connection to a Service's address, seen going to the pod
+        // behind it; and another process's connection to that pod, which
+        // must not be taken for it.
+        t.apply(start(1, 100, "10.244.0.7:35546", "10.96.12.34:8080"), t0);
+        t.apply(start(2, 200, "172.18.0.2:41000", "10.244.0.6:8080"), t0);
+        let a = alert("10.244.0.7:35546", "10.244.0.6:8080", t0);
+        let p = t.process_for(&a).unwrap();
+        assert_eq!((p.pid, p.translated), (100, true));
+        // And the reply.
+        let reply = alert("10.244.0.6:8080", "10.244.0.7:35546", t0);
+        assert_eq!(t.process_for(&reply).map(|p| p.pid), Some(100));
+    }
+
+    #[test]
     fn names_the_process_behind_a_translated_connection() {
         let t0: Timestamp = "2026-12-28T10:00:00Z".parse().unwrap();
         let mut t = table();
@@ -742,8 +777,17 @@ mod tests {
             (&format!("/docker/{id}"), None, Some("3f2a1b2c3d4e")),
             (&format!("/system.slice/docker-{id}.scope/init.scope"), None, Some("3f2a1b2c3d4e")),
             ("/", None, None),
-            // As the kernel names a group the scan has not found.
+            // As the kernel names a group the scan has not found: cut to
+            // 63 bytes.
             (&format!("libpod-{id}.scope/container"), None, Some("3f2a1b2c3d4e")),
+            (&format!("libpod-{id}.scope")[..63], None, Some("3f2a1b2c3d4e")),
+            (
+                &format!("kubelet-kubepods-besteffort-pod1.slice/{}", &format!("cri-containerd-{id}.scope")[..63]),
+                None,
+                Some("3f2a1b2c3d4e"),
+            ),
+            // Not cut: a name that happens to end in digits.
+            ("system.slice/user-1000abcdef12.scope", Some("user-1000abcdef12.scope"), None),
             ("system.slice/nginx.service", Some("nginx.service"), None),
         ];
         for (path, unit, container) in cases {

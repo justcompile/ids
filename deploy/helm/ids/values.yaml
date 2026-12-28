@@ -1,0 +1,70 @@
+# Defaults for kind (kindnet). See docs/design/kubernetes.md, and the
+# per-CNI notes on `agent.network.interfaces` below.
+
+image:
+  # No image is published yet: build one with `make image` and load it into
+  # the cluster (`kind load`), or push it to your registry.
+  repository: localhost/ids
+  tag: dev
+  pullPolicy: IfNotPresent
+
+# Bearer token the agents send to the collector. Generated (and kept across
+# upgrades) when empty.
+token: ""
+
+collector:
+  enabled: true
+  port: 8080
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 512Mi }
+
+agent:
+  # Where each container keeps its state on the node (baselines, the
+  # journal position, alerts.jsonl), in host/ and network/.
+  stateDir: /var/lib/ids
+  # Every node, the control plane included.
+  tolerations:
+    - operator: Exists
+  nodeSelector: {}
+  priorityClassName: ""
+
+  # Programs started (eBPF), file integrity and logins of the node.
+  host:
+    enabled: true
+    resources:
+      requests: { cpu: 20m, memory: 64Mi }
+      limits: { memory: 256Mi }
+
+  # Packet capture, and the connection monitor (eBPF) that names the process
+  # and container behind each connection.
+  network:
+    enabled: true
+    # The node's pod interfaces, which see pods' traffic with the pods' own
+    # addresses:
+    #   kindnet: "veth*"    Calico: "cali*"    Cilium: "lxc*"
+    #   Flannel: "cni0" (the bridge sees every pod on the node)
+    # Add the node's own interface (such as "eth0") for traffic to and from
+    # the node itself; pods' traffic that leaves the node through it is then
+    # seen twice, with the node's address once NAT applies.
+    interfaces: ["veth*"]
+    resources:
+      requests: { cpu: 50m, memory: 128Mi }
+      limits: { memory: 1Gi }
+
+# The agents' ids.toml (config/ids.example.toml lists every key). The rules
+# are the image's; [forward] is set by the chart.
+config: |
+  [general]
+  rules = ["/usr/share/ids/rules"]
+  alert_log = "alerts.jsonl"
+
+  # Replaces the default variables, so both are needed. kind's pods and
+  # Services are in 10.244.0.0/16 and 10.96.0.0/12.
+  [detect.vars]
+  HOME_NET = "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7,fe80::/10"
+  EXTERNAL_NET = "!$HOME_NET"
+
+  [agent]
+  # The node's file system, mounted by the chart.
+  root = "/host"

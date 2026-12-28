@@ -1,0 +1,129 @@
+{{- if or .Values.agent.host.enabled .Values.agent.network.enabled }}
+# The agent on every node: one pod, two containers, each with only the
+# privileges its monitors need (as the systemd units in packaging/systemd).
+# Both see the node's processes (hostPID) and network (hostNetwork); the
+# namespace must allow privileged pods (pod security admission).
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "ids.fullname" . }}-agent
+  labels:
+    {{- include "ids.labels" . | nindent 4 }}
+    app.kubernetes.io/component: agent
+spec:
+  selector:
+    matchLabels:
+      {{- include "ids.selector" (dict "root" . "component" "agent") | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        {{- include "ids.selector" (dict "root" . "component" "agent") | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.config | sha256sum }}
+    spec:
+      hostNetwork: true
+      hostPID: true
+      # Resolves the collector's Service from the node's network.
+      dnsPolicy: ClusterFirstWithHostNet
+      # Neither container talks to the Kubernetes API (yet).
+      automountServiceAccountToken: false
+      {{- with .Values.agent.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.agent.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.agent.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        {{- if .Values.agent.host.enabled }}
+        - name: host
+          image: {{ include "ids.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/etc/ids/ids.toml", "agent", "--forward", "{{ include "ids.collectorUrl" . }}"]
+          env:
+            - name: IDS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ include "ids.fullname" . }}-token, key: token }
+          securityContext:
+            # Root, with only: reading any file and any process's executable
+            # (DAC_READ_SEARCH, SYS_PTRACE), and the eBPF program that reports
+            # every program started (BPF, PERFMON).
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [DAC_READ_SEARCH, SYS_PTRACE, BPF, PERFMON]
+            # Runtime default profiles may refuse bpf(2).
+            seccompProfile: { type: Unconfined }
+          resources:
+            {{- toYaml .Values.agent.host.resources | nindent 12 }}
+          workingDir: /var/lib/ids
+          volumeMounts:
+            - { name: config, mountPath: /etc/ids, readOnly: true }
+            - { name: state-host, mountPath: /var/lib/ids }
+            # The node's files, logins (journal) and home directories, read
+            # under [agent] root.
+            - { name: host-root, mountPath: /host, readOnly: true, mountPropagation: HostToContainer }
+            # The node's control groups: which pod and container a process
+            # is in.
+            - { name: cgroup, mountPath: /sys/fs/cgroup, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+        {{- end }}
+        {{- if .Values.agent.network.enabled }}
+        - name: network
+          image: {{ include "ids.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/ids/ids.toml
+            - sensor
+            - --interface
+            - {{ join "," .Values.agent.network.interfaces | quote }}
+            - --forward
+            - {{ include "ids.collectorUrl" . | quote }}
+          env:
+            - name: IDS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ include "ids.fullname" . }}-token, key: token }
+          securityContext:
+            # Root, with only: capturing packets (NET_RAW), and the eBPF
+            # program that names the process behind each connection (BPF,
+            # PERFMON). It parses what arrives from the network, so it gets
+            # neither the node's files nor any credentials.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+              add: [NET_RAW, BPF, PERFMON]
+            seccompProfile: { type: Unconfined }
+          resources:
+            {{- toYaml .Values.agent.network.resources | nindent 12 }}
+          workingDir: /var/lib/ids
+          volumeMounts:
+            - { name: config, mountPath: /etc/ids, readOnly: true }
+            - { name: state-network, mountPath: /var/lib/ids }
+            - { name: cgroup, mountPath: /sys/fs/cgroup, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+        {{- end }}
+      volumes:
+        - name: config
+          configMap: { name: {{ include "ids.fullname" . }} }
+        - name: state-host
+          hostPath: { path: {{ printf "%s/host" .Values.agent.stateDir }}, type: DirectoryOrCreate }
+        - name: state-network
+          hostPath: { path: {{ printf "%s/network" .Values.agent.stateDir }}, type: DirectoryOrCreate }
+        - name: host-root
+          hostPath: { path: /, type: Directory }
+        - name: cgroup
+          hostPath: { path: /sys/fs/cgroup, type: Directory }
+        - name: tmp
+          emptyDir: {}
+{{- end }}

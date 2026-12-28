@@ -1,0 +1,9 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "ids.fullname" . }}
+  labels:
+    {{- include "ids.labels" . | nindent 4 }}
+data:
+  ids.toml: |
+    {{- .Values.config | nindent 4 }}

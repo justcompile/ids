@@ -9,6 +9,7 @@ PREFIX  ?= /usr/local
 TARGET  ?= tls
 FUZZ_SECS ?= 60
 CONTAINER ?= $(shell command -v podman || command -v docker)
+IMAGE   ?= localhost/ids:dev
 DISTROS ?= docker.io/rockylinux/rockylinux:9 docker.io/rockylinux/rockylinux:10 \
            docker.io/library/amazonlinux:2023 docker.io/library/debian:12 docker.io/library/debian:13
 FUZZ_TARGETS := capture decode dns http tls tls_assembler stream quic engine intel
@@ -20,7 +21,7 @@ FUZZ_CARGO   := cargo +nightly fuzz
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e soak bench fmt fmt-check clippy lint check \
         rules-check fuzz fuzz-build fuzz-all fuzz-check fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install install-systemd ebpf \
-        uninstall clean linux linux-test
+        uninstall clean linux linux-test image kind-test
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target> [IFACE=en0] [LISTEN=127.0.0.1:8080]\n\n"} \
@@ -51,6 +52,12 @@ linux-test: ## Run target/linux/ids on each supported distribution
 		$(CONTAINER) run --rm --security-opt label=disable --cap-add NET_RAW -v "$(CURDIR)":/src:ro $$image \
 			bash /src/packaging/smoke-test.sh /src/target/linux/ids /src/rules; \
 	done
+
+image: linux ## Build the container image $(IMAGE) from target/linux/ids
+	$(CONTAINER) build -f packaging/Containerfile -t $(IMAGE) .
+
+kind-test: ## Deploy $(IMAGE) to a kind cluster and check its alerts (KEEP=1 keeps the cluster)
+	CONTAINER="$(CONTAINER)" IMAGE="$(IMAGE)" deploy/kind/test.sh
 
 $(BIN): $(shell find crates -name '*.rs' -o -name '*.toml' -o -name '*.html') Cargo.toml
 	$(CARGO) build --release

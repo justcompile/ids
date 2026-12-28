@@ -1,0 +1,4 @@
+# The image (packaging/Containerfile) needs only these.
+*
+!target/linux/ids
+!rules

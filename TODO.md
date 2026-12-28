@@ -77,7 +77,7 @@ The collector's list of remote sensors is capped at 1024, dropping the one heard
 - [x] **eBPF connection events** (M). The sensor names the process, user, systemd unit and container behind each outgoing TCP connection in network alerts (`[sensor] processes`). Containers on a bridge network are matched by remote address and time (`translated`). Tested on Debian 12 and Rocky 9, with podman.
 - [x] **Capture on several interfaces** (M). `interface = ["eth0", "br-*"]` or `-i eth0,docker0`, with patterns matching interfaces as they appear, per-interface filters, copies seen on two interfaces left out, and an `ids-sensor` unit for the config's list. Tested on Rocky 9 with podman.
 - [x] **systemd units** (S). `ids-sensor@IFACE`, `ids-agent` and `ids-server` in `packaging/systemd/`, hardened (`systemd-analyze security` 1.5–2.6), installed by `packaging/install-systemd.sh`.
-- [ ] **Packages and a container image** (M). `.deb` and `.rpm` with the units (in `/usr/lib/systemd/system`, the binary in `/usr/bin`), and a Dockerfile (sensor with `--net=host`).
+- [ ] **Packages** (M). `.deb` and `.rpm` with the units (in `/usr/lib/systemd/system`, the binary in `/usr/bin`). The container image is done (`packaging/Containerfile`, `make image`) but not published: push it to a registry from `release.yml`.
 - [ ] **eBPF file events** (M). Immediate file integrity events that name the process, keeping the scan as a periodic reconciliation. Replaces inotify where available.
 
 ## 2. Verify and harden what exists
@@ -124,6 +124,6 @@ The collector's list of remote sensors is capped at 1024, dropping the one heard
 
 ## 6. Platform support
 
-- [ ] **Kubernetes** (L). An agent DaemonSet alongside any CNI, pod identity from cgroups and the API on alerts and records, a Helm chart, and Cilium's Hubble as an input. Design and phases: [docs/design/kubernetes.md](docs/design/kubernetes.md).
+- [ ] **Kubernetes** (L). An agent DaemonSet alongside any CNI, pod identity from cgroups and the API on alerts and records, a Helm chart, and Cilium's Hubble as an input. Design and phases: [docs/design/kubernetes.md](docs/design/kubernetes.md). Phase 2 is half done: the image, the chart and `make kind-test` (kindnet) in CI; Calico is left.
 - [ ] **Windows host agent** (L). Event Log (4625/4624 logons, 4688 process creation), registry Run keys as persistence paths, Npcap for capture.
 - [ ] **IPv6 coverage review** (S). Decoding and rules handle IPv6; check the behaviour detectors and synth scenarios exercise it too.

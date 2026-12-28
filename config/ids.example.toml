@@ -179,6 +179,13 @@ alert_every_secs = 3600       # one alert per host and indicator per hour
 # ---------------------------------------------------------------------- agent
 # Path defaults depend on the OS (macOS vs Linux); these are the Linux ones.
 
+[agent]
+# In a container with the host's file system mounted at this path (as the
+# Kubernetes chart does): the files below, the accounts' home directories and
+# the journal are the host's, read under it, and alerts name them as the host
+# does (/etc/shadow, not /host/etc/shadow).
+# root = "/host"
+
 [agent.fim]
 enabled = true
 interval_secs = 60
