@@ -304,7 +304,7 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 | `GET /api/alerts/{id}` | One alert |
 | `GET /api/stats?…same filters…` | Counts, 60-minute timeline, top rules and sources, sensors |
 | `GET /api/stream` | Server-Sent Events: `alert` events, plus `lagged` if the client fell behind |
-| `POST /api/ingest` | Body `{sensor, role, alerts: [...], stats}`; `Authorization: Bearer <token>` when a token is configured |
+| `POST /api/ingest` | Body `{sensor, role, alerts: [...], stats}` (name up to 128 characters, role 32, stats 64 KB); `Authorization: Bearer <token>` when a token is configured. The collector remembers 1024 sensors, dropping the one heard from least recently |
 | `POST /api/rules/reload` | Reload rules and suppressions; needs a configured token. `422` with the reason if they don't load, `409` if this process only collects |
 | `GET /healthz` | Liveness check |
 

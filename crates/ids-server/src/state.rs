@@ -87,6 +87,10 @@ pub struct ServerState {
 
 /// Sensors not heard from for this long are shown as offline.
 pub const SENSOR_TIMEOUT_SECS: i64 = 60;
+/// Sensors remembered at most. A new one beyond that replaces the one
+/// heard from least recently, which comes back with its next heartbeat if
+/// it is still running.
+pub const MAX_SENSORS: usize = 1024;
 
 impl ServerState {
     pub fn new(max_alerts: usize, token: Option<String>) -> Arc<Self> {
@@ -160,6 +164,12 @@ impl ServerState {
     /// Registers or refreshes a sensor (heartbeat).
     pub fn touch_sensor(&self, name: &str, role: &str, stats: Option<serde_json::Value>, local: bool) {
         let mut s = self.sensors.write().unwrap();
+        if !s.contains_key(name) && s.len() >= MAX_SENSORS {
+            let oldest = s.values().filter(|i| !i.local).min_by_key(|i| i.last_seen).map(|i| i.name.clone());
+            if let Some(oldest) = oldest {
+                s.remove(&oldest);
+            }
+        }
         let info = s.entry(name.to_string()).or_insert_with(|| SensorInfo {
             name: name.to_string(),
             role: role.to_string(),
@@ -402,6 +412,21 @@ mod tests {
         assert_eq!(s["sensors_online"], 1);
         assert_eq!(s["totals"]["packets"], 42);
         assert_eq!(st.sensors()[0].alerts, 4);
+    }
+
+    #[test]
+    fn remembers_a_bounded_number_of_sensors() {
+        let st = ServerState::new(10, None);
+        st.touch_sensor("local", "sensor", None, true);
+        for i in 0..MAX_SENSORS + 10 {
+            st.touch_sensor(&format!("s{i}"), "sensor", None, false);
+        }
+        let names: Vec<String> = st.sensors().into_iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), MAX_SENSORS);
+        // This process's own sensor stays; the first remote ones went.
+        assert!(names.contains(&"local".to_string()));
+        assert!(!names.contains(&"s0".to_string()));
+        assert!(names.contains(&format!("s{}", MAX_SENSORS + 9)));
     }
 
     #[test]

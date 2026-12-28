@@ -64,7 +64,7 @@ The order agreed for Linux, and what is already decided:
 3. ~~**eBPF connection events.**~~ Done; see above. Not yet: UDP and incoming connections, and connection events for host rules (an agent `HostEvent` per connection).
 4. ~~**Capture on several interfaces.**~~ Done; see above.
 
-Also open: the collector's list of remote sensors (`ServerState.sensors`) has no cap.
+The collector's list of remote sensors is capped at 1024, dropping the one heard from least recently.
 
 ## 1. Linux first
 
