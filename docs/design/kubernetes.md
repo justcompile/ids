@@ -194,7 +194,7 @@ Kubernetes one.
    than against it. It depends on the telemetry design's flow records,
    because the detectors must accept records as well as packets (phase 4
    there).
-2. **Respond through the CNI.** An opt-in action on chosen rules labels a
+2. **Respond through the CNI** (deferred; see the phases). An opt-in action on chosen rules labels a
    pod `ids.quarantine=true`. A NetworkPolicy installed by the chart then
    cuts the pod off, and the CNI enforces it. This needs `patch` on pods.
    It is off by default, limited to named rules and namespaces, and
@@ -208,28 +208,33 @@ Kubernetes one.
    the cgroup path, with the watch on this node's pods, on process starts
    and connections. Done when a process or connection alert from a kind or
    k3s cluster names the pod, namespace and workload.
-2. **Image, DaemonSet, chart.** Done when `helm install` on a k3s cluster
-   (Flannel) and a kind cluster with Calico produces alerts from pod
-   traffic, with pod identity on both ends. This shares work with the
-   packaging item in TODO.md.
+2. **Image, DaemonSet, chart, on kind.** Kind runs on a developer's
+   machine and in CI, so it is the first target. Done when `helm install`
+   on kind (kindnet), and then on kind with Calico, produces alerts from pod
+   traffic, with pod identity on both ends, and CI runs that test. This
+   shares work with the packaging item in TODO.md.
 3. **Addresses to pods, Services and suppressions.** The `src_k8s` and
    `dst_k8s` fields, matched by time; rules and suppressions on them;
    collector-side naming of pods on other nodes.
-4. **Cilium.** Test whether capture on `lxc*` misses traffic between pods
-   on one node. If it does, add the Hubble input.
-5. **Quarantine through NetworkPolicy**, if wanted.
+4. **Cilium**, on kind as well. Test whether capture on `lxc*` misses
+   traffic between pods on one node. If it does, add the Hubble input.
+5. **Managed clusters:** EKS, GKE, AKS, with their default CNIs (the AWS
+   VPC CNI, GKE Dataplane V2 (Cilium), Azure CNI). Their node images,
+   kernels and pod security defaults differ from kind's.
+
+**Quarantine through NetworkPolicy** is deferred: it will be decided once
+ids works on a cluster.
 
 Phase 1 comes first because it benefits every host that runs containers,
 not only clusters. Phases 1 and 2 are a few pull requests each.
 
 ## Open questions
 
-1. **Which clusters matter first?** Managed (EKS, GKE, AKS) or self-run
-   (k3s, kubeadm), and which CNIs. This sets the chart's defaults and the
-   test matrix.
-2. **One agent or two DaemonSets?** One agent per node follows the
+Decided: kind first (it runs locally and in CI), managed clusters second.
+Quarantine is deferred until ids works on a cluster.
+
+1. **One agent or two DaemonSets?** One agent per node follows the
    telemetry doc's option. Two DaemonSets (host and network) would let
    clusters choose one.
-3. **Per-workload baselines:** in phase 3, or later with the anomaly
+2. **Per-workload baselines:** in phase 3, or later with the anomaly
    model work in TODO.md?
-4. **Quarantine:** wanted at all, and if so, who may turn it on?
