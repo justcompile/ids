@@ -106,6 +106,7 @@ The collector's list of remote sensors is capped at 1024, dropping the one heard
 ## 4. Operations
 
 - [x] **Rule hot reload** (S). SIGHUP or `POST /api/rules/reload` (token required) reloads rules and suppressions, all or nothing.
+- [ ] **Telemetry and retrohunting** (L). Detection stays at the edge; sensors and agents also stream summarised events to a store, and `ids hunt` searches or replays rules over them. Design and phases: [docs/design/telemetry-and-retrohunting.md](docs/design/telemetry-and-retrohunting.md).
 - [ ] **Persistent alert storage** (M). SQLite (or DuckDB) behind the server so history survives restarts beyond the JSON-lines tail and can be queried over longer ranges.
 - [ ] **More outputs** (S each). Syslog (RFC 5424), webhooks (Slack/Teams/PagerDuty) with severity routing, and a Prometheus `/metrics` endpoint (packets, drops, alerts by rule).
 - [ ] **Alert correlation** (M). Group related alerts into incidents — e.g. scan → brute force → successful login → new persistence from the same source — with a combined severity.
