@@ -43,28 +43,66 @@ existed before ids was installed.
 ## Deployment
 
 ```
- every node: DaemonSet ids-agent
-   ├─ host module: programs started (eBPF), node FIM, node logins
-   ├─ network module: pod and node interfaces      ──▶ alerts, telemetry
-   ├─ connection monitor (eBPF)                         │
-   └─ pod metadata: watches this node's pods            │
-                                                        ▼
- Deployment ids-collector (+ Service, PVC for the telemetry store)
+ every node: DaemonSet ids-agent, one pod with two containers
+   ├─ host:    programs started (eBPF), node FIM, node logins,
+   │           watches this node's pods, answers identity lookups ─┐
+   │                    ▲ (Unix socket in a shared emptyDir)       │
+   └─ network: pod and node interfaces, connection monitor (eBPF) ─┤
+                                                                   ▼ alerts,
+ Deployment ids-collector (+ Service, PVC for the telemetry store)   telemetry
 ```
 
-The agent pod needs:
+### One DaemonSet, two containers
+
+ids runs as **one DaemonSet whose pod has two containers**, `host` and
+`network`. Each container in a pod has its own security context, resource
+limits and restarts. So this gives:
+
+- **One install:** one pod and one identity per node (the node's name).
+- **Separate privileges:** the network container, which parses hostile
+  input, keeps only what capture needs.
+- **Separate limits:** the network container's CPU and memory grow with
+  traffic. If it is killed, host monitoring carries on.
+- **Supervision for free:** the kubelet restarts each container. This is
+  the "one unit, two processes" design from the telemetry doc, with the
+  kubelet as the supervisor.
+
+**Who watches the API.** Only the `host` container watches this node's pods,
+and only it holds the API token. The pod sets
+`automountServiceAccountToken: false` and mounts a projected token into
+`host` alone. The `network` container asks `host` for identities (by
+cgroup, pod UID or IP) over a Unix socket in a shared `emptyDir`. If the
+socket is down, it still reports what the cgroup path gives (pod UID and
+container ID).
+
+The design costs one API watch per node, and nothing that parses packets
+can read cluster credentials.
+
+**Options.** Chart values turn either container off, for example for
+host-only monitoring where a mesh encrypts everything. If a cluster needs
+the two on different nodes, such as capture only on ingress nodes, the
+chart can split them into two DaemonSets later. Until then, one is
+simpler.
+
+Alternatives considered:
+
+- **One container:** it would hold the union of both containers'
+  privileges, so the packet parsers would run with host rights, and one
+  memory limit would cover both.
+- **Two DaemonSets from the start:** two pods and two API watches per
+  node, and more for users to set up, for a choice few clusters need.
+
+### What the pod needs
 
 - **Host namespaces:**
   - `hostNetwork`, to capture on the node's interfaces;
   - `hostPID`, so `/proc` holds the node's processes. The process monitor
     reads parents and executables there.
-- **Capabilities:**
-  - network module: `NET_RAW`, `BPF`, `PERFMON`;
-  - host module: `DAC_READ_SEARCH` and `SYS_PTRACE`.
+- **Capabilities, per container:**
+  - `network`: `NET_RAW`, `BPF`, `PERFMON`;
+  - `host`: `DAC_READ_SEARCH`, `SYS_PTRACE`, `BPF`, `PERFMON`.
 
-  This is the split the systemd units make today. With the two-process
-  agent from the telemetry doc, the network child keeps only the first
-  three.
+  This is the split the systemd units make today.
 - **Mounts:**
   - `/sys/fs/cgroup` and `/sys/kernel/btf` (read-only);
   - the node's root at `/host` (read-only), for file integrity;
@@ -75,8 +113,8 @@ The agent pod needs:
 - **Namespace:** pod security admission must allow privileged pods in the
   namespace ids runs in (`pod-security.kubernetes.io/enforce: privileged`).
 - **RBAC:** `get`, `list` and `watch` on pods and namespaces, and
-  ReplicaSets to name Deployments. Pods are watched for this node only
-  (`spec.nodeName`).
+  ReplicaSets to name Deployments, used by the `host` container only. Pods
+  are watched for this node only (`spec.nodeName`).
 
 The packaging is:
 
@@ -151,14 +189,62 @@ A `k8s` object goes on each endpoint and on the process:
 
 **Labels.** Rules and suppressions can match the new fields. For
 example, `src_k8s.namespace: kube-system` lets known system traffic be
-suppressed by namespace rather than by IP, which would churn. Anomaly
-baselines could also be kept per workload rather than per IP, because
-pods of one Deployment behave alike and live briefly: a baseline per pod
-IP never matures.
+suppressed by namespace rather than by IP, which would churn.
 
 This identity work helps plain Docker and podman hosts too: container
 names come from the same idea, with the runtime's API in place of the
 Kubernetes one.
+
+### Baselines per workload
+
+The anomaly detector keeps a baseline **per monitored IP address**. Every
+minute (`bucket_secs`) it measures five things per host:
+
+- bytes out;
+- packets out;
+- flows out;
+- distinct destinations;
+- distinct ports.
+
+For each, it keeps a moving mean and variance (`alpha`). It alerts on a
+minute more than `z_threshold` standard deviations from the mean, after 15
+minutes of learning (`warmup_buckets`).
+
+That suits servers, whose addresses last for months. In a cluster it fails
+both ways:
+
+- **Pods are short-lived.** A new pod's IP has no baseline, so it is still
+  learning when something happens.
+- **IPs get reused.** An unrelated pod that gets a reused IP inherits a
+  baseline learned from different behaviour.
+
+Instead, a pod's metrics go into the baseline of its **workload**
+(`namespace/Kind/name`, for example `shop/Deployment/checkout`):
+
+- **Shared learning:** every replica adds samples to one baseline.
+  Samples are taken per pod rather than summed, so that scaling from 3
+  replicas to 10 does not itself look anomalous.
+- **New pods:** a new pod is judged against its workload from its first
+  minute, with no warm-up of its own.
+- **First-seen destinations:** "checkout has never talked to this
+  destination" holds across all its replicas. This is the first-seen
+  destinations idea in TODO.md's anomaly item, and a strong signal of a
+  compromised pod.
+- **Fallback:** a Job started by a CronJob uses the CronJob's name, since
+  the Job's own name changes each run. Bare pods and one-off Jobs use a
+  baseline per namespace.
+
+The complications:
+
+- **Unequal replicas:** leader and followers, shards or a canary differ
+  for real. Their spread widens the baseline, which lowers sensitivity
+  rather than causing false alerts.
+- **New versions:** a new version can change behaviour legitimately. A
+  rollout, seen as a new ReplicaSet or image, makes the baseline adapt
+  faster for a while (a larger `alpha`). It is not reset, because a
+  compromise can arrive with a deployment.
+- **Persistence:** baselines are saved by workload, which also makes them
+  survive pod restarts.
 
 ## What is different in a cluster
 
@@ -213,9 +299,14 @@ Kubernetes one.
    on kind (kindnet), and then on kind with Calico, produces alerts from pod
    traffic, with pod identity on both ends, and CI runs that test. This
    shares work with the packaging item in TODO.md.
-3. **Addresses to pods, Services and suppressions.** The `src_k8s` and
-   `dst_k8s` fields, matched by time; rules and suppressions on them;
-   collector-side naming of pods on other nodes.
+3. **Addresses to pods, Services, suppressions and baselines.**
+   - The `src_k8s` and `dst_k8s` fields, matched by time.
+   - Rules and suppressions on them.
+   - Collector-side naming of pods on other nodes.
+   - Anomaly baselines per workload, with first-seen destinations.
+
+   Done when a pod replaced by a new replica is judged against its
+   workload's baseline from its first minute.
 4. **Cilium**, on kind as well. Test whether capture on `lxc*` misses
    traffic between pods on one node. If it does, add the Hubble input.
 5. **Managed clusters:** EKS, GKE, AKS, with their default CNIs (the AWS
@@ -228,13 +319,12 @@ ids works on a cluster.
 Phase 1 comes first because it benefits every host that runs containers,
 not only clusters. Phases 1 and 2 are a few pull requests each.
 
-## Open questions
+## Decisions and open questions
 
-Decided: kind first (it runs locally and in CI), managed clusters second.
-Quarantine is deferred until ids works on a cluster.
+Decided:
 
-1. **One agent or two DaemonSets?** One agent per node follows the
-   telemetry doc's option. Two DaemonSets (host and network) would let
-   clusters choose one.
-2. **Per-workload baselines:** in phase 3, or later with the anomaly
-   model work in TODO.md?
+- kind first (it runs locally and in CI), managed clusters second;
+- quarantine deferred until ids works on a cluster.
+
+No questions are left open for now. The one DaemonSet with two containers,
+and baselines per workload in phase 3, are proposed above.
