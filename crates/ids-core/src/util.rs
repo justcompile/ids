@@ -104,8 +104,41 @@ pub fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()>
     std::fs::rename(&tmp, path)
 }
 
+/// Whether `name` (an interface's) matches `pattern`, where `*` stands for
+/// any run of characters and `?` for one.
+pub fn name_matches(pattern: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match p.split_first() {
+            None => n.is_empty(),
+            Some((b'*', rest)) => (0..=n.len()).any(|i| go(rest, &n[i..])),
+            Some((b'?', rest)) => !n.is_empty() && go(rest, &n[1..]),
+            Some((c, rest)) => n.first() == Some(c) && go(rest, &n[1..]),
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+/// Whether `pattern` can match several names rather than one.
+pub fn is_pattern(pattern: &str) -> bool {
+    pattern.contains(['*', '?'])
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_interface_patterns() {
+        assert!(name_matches("br-*", "br-3f2a1b2c3d4e"));
+        assert!(name_matches("veth*", "veth"));
+        assert!(name_matches("eth?", "eth1"));
+        assert!(name_matches("eth0", "eth0"));
+        assert!(!name_matches("eth0", "eth0.10"));
+        assert!(!name_matches("br-*", "docker0"));
+        assert!(!name_matches("eth?", "eth10"));
+        assert!(name_matches("*", "anything"));
+        assert!(is_pattern("br-*") && is_pattern("eth?") && !is_pattern("eth0"));
+    }
 
     #[cfg(unix)]
     #[test]
@@ -125,8 +158,6 @@ mod tests {
         drop(open_private_append(&log).unwrap());
         assert_eq!(mode(&log), 0o640);
     }
-
-    use super::*;
 
     #[test]
     fn entropy_bounds() {

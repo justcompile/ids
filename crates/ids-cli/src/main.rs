@@ -1,5 +1,7 @@
 //! `ids` – a network and host intrusion detection system.
 
+#[cfg(feature = "live")]
+mod capture;
 mod pipeline;
 mod reload;
 
@@ -63,11 +65,13 @@ enum Cmd {
         #[arg(short, long)]
         quiet: bool,
     },
-    /// Capture live traffic from a network interface (needs root).
+    /// Capture live traffic from network interfaces (needs root).
     Sensor {
         /// Interface to capture on (default: first usable interface).
-        #[arg(short, long)]
-        interface: Option<String>,
+        /// Repeat it, or separate names with commas, for several; `*` in a
+        /// name matches any interface that fits, such as `br-*`.
+        #[arg(short, long, value_delimiter = ',')]
+        interface: Vec<String>,
         /// BPF capture filter, e.g. "not port 22".
         #[arg(long)]
         bpf: Option<String>,
@@ -92,9 +96,10 @@ enum Cmd {
         /// Address to listen on (default 127.0.0.1:8080).
         #[arg(short, long)]
         listen: Option<String>,
-        /// Also capture live on this interface.
-        #[arg(long, value_name = "INTERFACE")]
-        sensor: Option<String>,
+        /// Also capture live on this interface (several: repeat it, or
+        /// separate them with commas).
+        #[arg(long, value_name = "INTERFACE", value_delimiter = ',')]
+        sensor: Vec<String>,
         /// Also run the host agent.
         #[arg(long)]
         agent: bool,
@@ -272,7 +277,7 @@ fn run(cli: Cli) -> anyhow::Result<()> {
             if let Some(b) = baseline {
                 cfg.detect.anomaly.baseline_path = Some(b);
             }
-            if interface.is_some() {
+            if !interface.is_empty() {
                 cfg.sensor.interface = interface;
             }
             if bpf.is_some() {
@@ -443,48 +448,21 @@ fn snapshot_json(s: &EngineSnapshot, drops: &AtomicU64) -> serde_json::Value {
     v
 }
 
-/// Starts live capture on a thread. Packets are dropped (and counted) rather
-/// than blocking capture when the engine falls behind.
+/// Starts live capture, on the interfaces `wanted` names or the config's.
 #[cfg(feature = "live")]
 fn spawn_capture(
     cfg: &Config,
-    interface: Option<String>,
+    wanted: &[String],
     tx: Sender<Packet>,
     drops: Arc<AtomicU64>,
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
-    use crossbeam_channel::TrySendError;
-    use ids_net::capture::live::{default_interface, LiveCapture};
-    let iface = match interface.or_else(|| cfg.sensor.interface.clone()) {
-        Some(i) => i,
-        None => default_interface()?,
-    };
-    let mut cap = LiveCapture::open(&iface, cfg.sensor.bpf.as_deref(), cfg.sensor.promiscuous, cfg.sensor.snaplen)?;
-    tracing::info!(
-        "capturing on {iface}{}",
-        cfg.sensor.bpf.as_deref().map(|b| format!(" (filter: {b})")).unwrap_or_default()
-    );
-    Ok(std::thread::Builder::new().name("ids-capture".into()).spawn(move || {
-        let result = cap.run(&STOP, |p| match tx.try_send(p) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                drops.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(TrySendError::Disconnected(_)) => STOP.store(true, Ordering::Relaxed),
-        });
-        match result {
-            Ok(s) => tracing::info!("capture stopped: {} frames, {} kernel drops", s.frames, s.dropped),
-            Err(e) => {
-                tracing::error!("{e:#}");
-                STOP.store(true, Ordering::Relaxed);
-            }
-        }
-    })?)
+    capture::spawn(cfg, wanted, tx, drops)
 }
 
 #[cfg(not(feature = "live"))]
 fn spawn_capture(
     _: &Config,
-    _: Option<String>,
+    _: &[String],
     _: Sender<Packet>,
     _: Arc<AtomicU64>,
 ) -> anyhow::Result<std::thread::JoinHandle<()>> {
@@ -526,7 +504,7 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Res
     let sinks = pipeline::sinks(cfg, SinkOptions { console: true, alert_log: true, role: "sensor", extra: vec![] })?;
     let drops = Arc::new(AtomicU64::new(0));
     let (tx, rx) = bounded(65_536);
-    let cap = spawn_capture(cfg, None, tx, drops.clone())?;
+    let cap = spawn_capture(cfg, &[], tx, drops.clone())?;
     // Kept until the engine has stopped.
     let tracking = ids_host::connections::Tracking::start(cfg.sensor.processes)?;
     let fwd = sinks.forward.clone();
@@ -583,7 +561,7 @@ fn cmd_agent(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Resu
 // -------------------------------------------------------------------- serve
 
 struct ServeOpts {
-    sensor: Option<String>,
+    sensor: Vec<String>,
     agent: bool,
     replay: Vec<PathBuf>,
     replay_speed: f64,
@@ -639,7 +617,7 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
     }
 
     let mut roles = Vec::new();
-    if opts.sensor.is_some() || !opts.replay.is_empty() {
+    if !opts.sensor.is_empty() || !opts.replay.is_empty() {
         roles.push("sensor");
     }
     if opts.agent {
@@ -678,10 +656,10 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
         )?;
         let drops = Arc::new(AtomicU64::new(0));
 
-        let pkt_rx = if opts.sensor.is_some() || !opts.replay.is_empty() {
+        let pkt_rx = if !opts.sensor.is_empty() || !opts.replay.is_empty() {
             let (tx, rx) = bounded(65_536);
-            if opts.sensor.is_some() {
-                threads.push(spawn_capture(cfg, opts.sensor.clone(), tx.clone(), drops.clone())?);
+            if !opts.sensor.is_empty() {
+                threads.push(spawn_capture(cfg, &opts.sensor, tx.clone(), drops.clone())?);
                 tracking = Some(ids_host::connections::Tracking::start(cfg.sensor.processes)?);
             }
             if !opts.replay.is_empty() {

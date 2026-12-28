@@ -23,7 +23,7 @@ if [ ! -e "$root/etc/ids/ids.toml" ]; then
 fi
 install -D -m 0644 packaging/systemd/ids.sysusers "$root/etc/sysusers.d/ids.conf"
 install -d -m 0755 "$root/etc/systemd/system"
-for unit in ids-sensor@.service ids-agent.service ids-server.service; do
+for unit in ids-sensor@.service ids-sensor.service ids-agent.service ids-server.service; do
     sed "s|/usr/local/bin/ids|$prefix/bin/ids|g" "packaging/systemd/$unit" > "$root/etc/systemd/system/$unit"
     chmod 0644 "$root/etc/systemd/system/$unit"
 done
@@ -41,6 +41,7 @@ Installed. Edit /etc/ids/ids.toml (HOME_NET at least), then start what this
 machine should run:
 
   systemctl enable --now ids-sensor@eth0    # network sensor, per interface
+  systemctl enable --now ids-sensor         # or on [sensor] interface = [...]
   systemctl enable --now ids-agent          # host agent
   systemctl enable --now ids-server         # dashboard and collector
 

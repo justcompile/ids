@@ -2,6 +2,7 @@
 //! file at all) is a valid configuration. See `config/ids.example.toml`.
 
 use crate::alert::Severity;
+use crate::util::{is_pattern, name_matches};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -85,9 +86,16 @@ pub struct ForwardConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SensorConfig {
-    pub interface: Option<String>,
+    /// Interfaces to capture on: one name or a list, where `*` and `?`
+    /// match any interface whose name fits, such as `br-*`, including ones
+    /// created later. Empty: the first usable interface.
+    #[serde(deserialize_with = "one_or_many")]
+    pub interface: Vec<String>,
     /// Optional BPF capture filter, e.g. `not port 22`.
     pub bpf: Option<String>,
+    /// A capture filter for some interfaces instead of `bpf`, by name or
+    /// pattern.
+    pub filters: BTreeMap<String, String>,
     pub promiscuous: bool,
     pub snaplen: i32,
     /// Name the process on this host behind each TCP connection in network
@@ -97,8 +105,40 @@ pub struct SensorConfig {
 
 impl Default for SensorConfig {
     fn default() -> Self {
-        SensorConfig { interface: None, bpf: None, promiscuous: true, snaplen: 65535, processes: Toggle::Auto }
+        SensorConfig {
+            interface: Vec::new(),
+            bpf: None,
+            filters: BTreeMap::new(),
+            promiscuous: true,
+            snaplen: 65535,
+            processes: Toggle::Auto,
+        }
     }
+}
+
+impl SensorConfig {
+    /// The capture filter for interface `name`: its own, else the first
+    /// pattern in `filters` that fits it, else `bpf`.
+    pub fn filter_for(&self, name: &str) -> Option<&str> {
+        let own = self
+            .filters
+            .get(name)
+            .or_else(|| self.filters.iter().find(|(p, _)| is_pattern(p) && name_matches(p, name)).map(|(_, f)| f));
+        own.or(self.bpf.as_ref()).map(String::as_str).filter(|f| !f.trim().is_empty())
+    }
+}
+
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 // ---------------------------------------------------------------- detection
@@ -629,6 +669,22 @@ pub fn expand_home(p: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensor_takes_one_interface_or_several() {
+        let sensor = |s: &str| toml::from_str::<Config>(&format!("[sensor]\n{s}")).unwrap().sensor;
+        assert_eq!(sensor("interface = \"eth0\"").interface, ["eth0"]);
+        assert_eq!(sensor("interface = [\"eth0\", \"br-*\"]").interface, ["eth0", "br-*"]);
+        assert!(sensor("").interface.is_empty());
+        let s = sensor("bpf = \"not port 22\"\n[sensor.filters]\ndocker0 = \"port 80\"\n\"br-*\" = \"not port 53\"");
+        assert_eq!(s.filter_for("docker0"), Some("port 80"));
+        assert_eq!(s.filter_for("br-1a2b"), Some("not port 53"));
+        assert_eq!(s.filter_for("eth0"), Some("not port 22"));
+        // Printed by `ids config` as it is read.
+        let again: Config =
+            toml::from_str(&toml::to_string(&Config { sensor: s, ..Default::default() }).unwrap()).unwrap();
+        assert_eq!(again.sensor.filters.len(), 2);
+    }
 
     #[test]
     fn journal_is_auto_true_or_false() {

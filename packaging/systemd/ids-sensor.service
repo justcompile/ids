@@ -1,0 +1,59 @@
+# Network sensor on the interfaces `interface` lists in [sensor] of
+# /etc/ids/ids.toml, such as ["eth0", "docker0", "br-*"]:
+# systemctl enable --now ids-sensor. For one interface, ids-sensor@eth0 does
+# the same without the config.
+# Runs as the unprivileged ids user, able to capture packets and to load the
+# eBPF program that names the process behind each connection.
+[Unit]
+Description=ids network sensor
+Documentation=https://github.com/justcompile/ids
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=ids
+Group=ids
+ExecStart=/usr/local/bin/ids --config /etc/ids/ids.toml --rules /etc/ids/rules sensor
+# Reloads rules and suppressions.
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+# Alerts, baselines and downloaded threat lists, readable by ids only.
+StateDirectory=ids/sensor
+StateDirectoryMode=0700
+WorkingDirectory=%S/ids/sensor
+UMask=0077
+
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+# Name the processes behind connections in alerts, through eBPF
+# ([sensor] processes); remove both to go without.
+AmbientCapabilities=CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=bpf
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
