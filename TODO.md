@@ -71,7 +71,7 @@ Also open: the collector's list of remote sensors (`ServerState.sensors`) has no
 `ids` is meant to run on Linux machines; macOS is for development. In this order:
 
 - [x] **One build for every distribution** (S). `make linux` builds on AlmaLinux 8 with libpcap linked in; CI runs it on Rocky Linux 9 and 10, Amazon Linux 2023, and Debian 12 and 13.
-- [ ] **Run the sensor and host agent as root on Linux** (S). Confirm live capture on a real interface, `/var/log/auth.log` / `/var/log/secure` parsing, and that FIM can read `/etc/sudoers`. Fix what turns up before building on it.
+- [x] **Run the sensor and host agent as root on Linux** (S). Done on Debian 12 and Rocky 9 under the systemd units: live capture, SSH login failures from the journal and `/var/log/secure`, and FIM hashing `/etc/shadow` and `/etc/sudoers`.
 - [x] **journald reader** (S). Logins from the systemd journal (`journal = "auto"`), so Debian 12 and Amazon Linux 2023, which write no `auth.log` or `secure` by default, are covered.
 - [x] **eBPF process events** (M). Every program as it starts, with its arguments, instead of a poll every 2 s; polling where eBPF is not available.
 - [x] **eBPF connection events** (M). The sensor names the process, user, systemd unit and container behind each outgoing TCP connection in network alerts (`[sensor] processes`). Containers on a bridge network are matched by remote address and time (`translated`). Tested on Debian 12 and Rocky 9, with podman.
