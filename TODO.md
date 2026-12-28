@@ -53,7 +53,7 @@ make linux                                        # target/linux/ids runs in bot
 
 Left for later:
 
-- [ ] **Resume the journal after a restart** (S). `--lines=0` loses what was logged while the agent was down. `--after-cursor` with the last `__CURSOR` saved next to the FIM baseline would close that.
+- [x] **Resume the journal after a restart** (S). The last `__CURSOR` read is saved in `journal-cursor` next to the FIM baseline, and journalctl starts `--after-cursor` it. Tested on Debian 12 and Rocky 9: failures logged while the agent was stopped raise an alert when it starts.
 
 ## Next up
 

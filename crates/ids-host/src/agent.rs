@@ -2,7 +2,9 @@
 //! the engine over a channel.
 
 use crate::fim::FimScanner;
-use crate::logs::{journal_available, spawn_command_source, FileTail, LogParser, JOURNAL_COMMAND};
+use crate::logs::{
+    journal_available, spawn_command_source, spawn_journal_source, FileTail, JournalPosition, LogParser, JOURNAL_LABEL,
+};
 use crate::process::ProcessMonitor;
 use crossbeam_channel::{unbounded, Sender};
 use ids_core::config::{expand_home, AgentConfig, LogsConfig, ProcessConfig, Toggle, AUTH_LOG_FILES};
@@ -136,13 +138,18 @@ impl HostAgent {
             for cmd in &sources.commands {
                 handles.push(spawn_command_source(cmd.clone(), line_tx.clone(), stop.clone()));
             }
+            let mut position = None;
+            if sources.journal {
+                handles.push(spawn_journal_source(cfg.logs.journal_cursor.clone(), line_tx.clone(), stop.clone()));
+                position = Some(JournalPosition::new(cfg.logs.journal_cursor.clone()));
+            }
             let mut tails: Vec<FileTail> =
                 sources.files.iter().map(|p| FileTail::new(p, cfg.logs.from_start)).collect();
             let (tx, stop) = (tx.clone(), stop.clone());
             drop(line_tx);
             handles.push(std::thread::Builder::new().name("ids-logs".into()).spawn(move || {
                 let (mut lines, mut parser) = (Vec::new(), LogParser::default());
-                while !stop.load(Ordering::Relaxed) {
+                'run: while !stop.load(Ordering::Relaxed) {
                     for t in &mut tails {
                         lines.clear();
                         t.poll(&mut lines);
@@ -150,24 +157,30 @@ impl HostAgent {
                         for l in &lines {
                             for ev in parser.events(&source, l) {
                                 if tx.send(ev).is_err() {
-                                    return;
+                                    break 'run;
                                 }
                             }
                         }
                     }
                     while let Ok((source, l)) = line_rx.try_recv() {
-                        let events = if source == JOURNAL_COMMAND {
+                        let events = if source == JOURNAL_LABEL {
                             parser.journal_events(&l)
                         } else {
                             parser.events(&source, &l)
                         };
                         for ev in events {
                             if tx.send(ev).is_err() {
-                                return;
+                                break 'run;
                             }
                         }
                     }
+                    if let Some(p) = &mut position {
+                        p.update(parser.journal_cursor.as_deref(), false);
+                    }
                     sleep_until(&stop, Duration::from_millis(500));
+                }
+                if let Some(p) = &mut position {
+                    p.update(parser.journal_cursor.as_deref(), true);
                 }
             })?);
             tracing::info!(
@@ -205,7 +218,7 @@ impl HostAgent {
 struct LogSources {
     journal: bool,
     files: Vec<PathBuf>,
-    /// Including [`JOURNAL_COMMAND`] when `journal` is set.
+    /// The user's own; the journal is followed apart.
     commands: Vec<String>,
     /// Some source can report logins.
     logins: bool,
@@ -227,9 +240,8 @@ impl LogSources {
         // writes are followed (Debian has no `secure`, Rocky no `auth.log`).
         let files: Vec<PathBuf> =
             cfg.files.iter().map(|p| expand_home(p)).filter(|p| !is_auth_log(p) || (!journal && exists(p))).collect();
-        let mut commands = cfg.commands.clone();
+        let commands = cfg.commands.clone();
         if journal {
-            commands.push(JOURNAL_COMMAND.to_string());
             #[cfg(unix)]
             // SAFETY: geteuid has no preconditions and cannot fail.
             if unsafe { libc::geteuid() } != 0 {
@@ -243,7 +255,7 @@ impl LogSources {
     }
 
     fn is_empty(&self) -> bool {
-        self.files.is_empty() && self.commands.is_empty()
+        !self.journal && self.files.is_empty() && self.commands.is_empty()
     }
 }
 
@@ -261,6 +273,7 @@ mod tests {
             files: vec!["/var/log/auth.log".into(), "/var/log/secure".into(), "/var/log/nginx/error.log".into()],
             commands: vec![],
             from_start: false,
+            journal_cursor: "journal-cursor".into(),
         };
         let only_secure = |p: &Path| p == Path::new("/var/log/secure");
         let names = |s: &LogSources| s.files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>();
@@ -269,7 +282,7 @@ mod tests {
         let s = LogSources::choose(&linux, true, only_secure).unwrap();
         assert!(s.journal && s.logins);
         assert_eq!(names(&s), ["/var/log/nginx/error.log"]);
-        assert_eq!(s.commands, [JOURNAL_COMMAND]);
+        assert!(s.commands.is_empty());
 
         // No systemd: the auth log that exists, quietly skipping the other.
         let s = LogSources::choose(&linux, false, only_secure).unwrap();
@@ -317,6 +330,7 @@ mod tests {
                 from_start: false,
                 enabled: true,
                 journal: Toggle::Off,
+                journal_cursor: dir.path().join("journal-cursor"),
             },
             process: ProcessConfig { enabled: false, ..Default::default() },
         };

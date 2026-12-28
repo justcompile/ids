@@ -115,6 +115,8 @@ fn pid(line: &str) -> Option<u32> {
 pub struct LogParser {
     /// Processes that failed to log someone in, the latest last.
     failed: VecDeque<(&'static str, u32)>,
+    /// The position of the last journal entry read (`__CURSOR`).
+    pub journal_cursor: Option<String>,
 }
 
 const MAX_FAILED: usize = 1000;
@@ -126,11 +128,15 @@ impl LogParser {
         self.emit(Timestamp::now(), source, line, |_| true)
     }
 
-    /// Like [`events`](Self::events) for one line of [`JOURNAL_COMMAND`]
+    /// Like [`events`](Self::events) for one line of [`journal_command`]
     /// output. Only the real login programs, running as root, can raise an
     /// `Auth` event: anyone can log a line that looks like sshd's.
     pub fn journal_events(&mut self, json: &str) -> Vec<HostEvent> {
-        let Some(e) = JournalEntry::parse(json) else { return Vec::new() };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else { return Vec::new() };
+        if let Some(c) = v.get("__CURSOR").and_then(journal_field) {
+            self.journal_cursor = Some(c);
+        }
+        let Some(e) = JournalEntry::from_value(&v) else { return Vec::new() };
         let ts = e.ts.unwrap_or_else(Timestamp::now);
         self.emit(ts, JOURNAL_SOURCE, &e.line, |service| e.may_log_in(service))
     }
@@ -166,10 +172,67 @@ impl LogParser {
 }
 
 /// Follows the systemd journal: auth and authpriv messages (what `auth.log`
-/// and `secure` hold), from now on, as JSON. `--all` keeps long messages,
-/// which would otherwise be `null`.
-pub const JOURNAL_COMMAND: &str =
-    "journalctl --follow --lines=0 --all --output=json SYSLOG_FACILITY=4 SYSLOG_FACILITY=10";
+/// and `secure` hold), as JSON, after `cursor` or else from now on. `--all`
+/// keeps long messages, which would otherwise be `null`.
+pub fn journal_command(cursor: Option<&str>) -> Command {
+    let mut c = Command::new("journalctl");
+    c.args(["--follow", "--all", "--output=json"]);
+    match cursor {
+        Some(cursor) => c.arg(format!("--after-cursor={cursor}")),
+        None => c.arg("--lines=0"),
+    };
+    c.args(["SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10"]);
+    c
+}
+
+/// How lines from the journal are labelled on their way to the parser.
+pub const JOURNAL_LABEL: &str = "journalctl --follow --output=json (auth, authpriv)";
+
+/// The position in the journal saved in `path`, if it holds one.
+pub fn read_journal_cursor(path: &Path) -> Option<String> {
+    let c = std::fs::read_to_string(path).ok()?;
+    let c = c.trim();
+    // `s=…;i=…;b=…;m=…;t=…;x=…`, in hexadecimal.
+    let valid = !c.is_empty() && c.len() <= 512 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"=;-_".contains(&b));
+    valid.then(|| c.to_string())
+}
+
+/// Keeps the position of the last journal entry read in a file, at most
+/// every few seconds.
+pub struct JournalPosition {
+    path: PathBuf,
+    saved: Option<String>,
+    last_save: Option<std::time::Instant>,
+    failed: bool,
+}
+
+impl JournalPosition {
+    pub fn new(path: PathBuf) -> JournalPosition {
+        let saved = read_journal_cursor(&path);
+        JournalPosition { path, saved, last_save: None, failed: false }
+    }
+
+    /// Saves `cursor` if it is new and the last save was long enough ago,
+    /// or if `now`.
+    pub fn update(&mut self, cursor: Option<&str>, now: bool) {
+        let Some(cursor) = cursor.filter(|c| self.saved.as_deref() != Some(*c)) else { return };
+        if !now && self.last_save.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        self.last_save = Some(std::time::Instant::now());
+        match ids_core::util::write_private(&self.path, format!("{cursor}\n").as_bytes()) {
+            Ok(()) => {
+                self.saved = Some(cursor.to_string());
+                self.failed = false;
+            }
+            Err(e) if !self.failed => {
+                self.failed = true;
+                tracing::warn!("saving the journal position in {}: {e}", self.path.display());
+            }
+            Err(_) => {}
+        }
+    }
+}
 
 /// The `source` of log events read from the journal.
 pub const JOURNAL_SOURCE: &str = "journal";
@@ -203,8 +266,12 @@ struct JournalEntry {
 }
 
 impl JournalEntry {
+    #[cfg(test)]
     fn parse(json: &str) -> Option<JournalEntry> {
-        let v: serde_json::Value = serde_json::from_str(json).ok()?;
+        JournalEntry::from_value(&serde_json::from_str(json).ok()?)
+    }
+
+    fn from_value(v: &serde_json::Value) -> Option<JournalEntry> {
         let field = |name: &str| journal_field(v.get(name)?);
         let message = field("MESSAGE")?.replace(['\n', '\r'], " ");
         let comm = field("_COMM");
@@ -396,13 +463,70 @@ pub fn spawn_command_source(
     tx: Sender<(String, String)>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
+    let shell = cmd.clone();
+    spawn_process_source(
+        cmd,
+        move || {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(&shell);
+            c
+        },
+        tx,
+        stop,
+    )
+}
+
+/// Follows the journal's logins, resuming after the position saved in
+/// `cursor_file`. A position journalctl exits on without anything being
+/// read past it (the journal was vacuumed, or the system reinstalled) is
+/// given up when it is started again, for reading from now on.
+pub fn spawn_journal_source(
+    cursor_file: PathBuf,
+    tx: Sender<(String, String)>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let mut tried: Option<String> = None;
+    spawn_process_source(
+        JOURNAL_LABEL.to_string(),
+        move || {
+            let cursor = match read_journal_cursor(&cursor_file) {
+                Some(c) if tried.as_ref() == Some(&c) => {
+                    tracing::warn!("cannot resume the journal where the agent left it; reading from now on");
+                    let _ = std::fs::remove_file(&cursor_file);
+                    tried = None;
+                    None
+                }
+                saved => {
+                    if saved.is_some() {
+                        tracing::info!("reading the journal from where the agent left it");
+                    }
+                    tried.clone_from(&saved);
+                    saved
+                }
+            };
+            journal_command(cursor.as_deref())
+        },
+        tx,
+        stop,
+    )
+}
+
+/// Runs the command `make` gives, again whenever it exits, sending each line
+/// it prints labelled `label`.
+fn spawn_process_source(
+    label: String,
+    mut make: impl FnMut() -> Command + Send + 'static,
+    tx: Sender<(String, String)>,
+    stop: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let cmd = label;
     std::thread::Builder::new()
         .name("ids-logcmd".into())
         .spawn(move || {
             let mut backoff = 5u64;
             while !stop.load(Ordering::Relaxed) {
-                let mut command = Command::new("sh");
-                command.arg("-c").arg(&cmd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+                let mut command = make();
+                command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
                 #[cfg(unix)]
                 {
                     use std::os::unix::process::CommandExt;
@@ -627,6 +751,53 @@ mod tests {
             "MESSAGE": message,
         })
         .to_string()
+    }
+
+    #[test]
+    fn remembers_the_position_in_the_journal() {
+        let cursor = "s=6a1b;i=2f3;b=9c8d;m=1a2b3c;t=63f1;x=77aa";
+        let mut line: serde_json::Value = serde_json::from_str(&journal("sshd", "sshd", 0, 7, "x")).unwrap();
+        line["__CURSOR"] = cursor.into();
+        let mut parser = LogParser::default();
+        parser.journal_events(&line.to_string());
+        assert_eq!(parser.journal_cursor.as_deref(), Some(cursor));
+        // A line without one leaves it.
+        parser.journal_events(&journal("sshd", "sshd", 0, 7, "y"));
+        assert_eq!(parser.journal_cursor.as_deref(), Some(cursor));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal-cursor");
+        let mut pos = JournalPosition::new(path.clone());
+        pos.update(Some(cursor), false);
+        assert_eq!(read_journal_cursor(&path).as_deref(), Some(cursor));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // Not again within 5 s, unless told to (on stop).
+        pos.update(Some("s=1;i=2"), false);
+        assert_eq!(read_journal_cursor(&path).as_deref(), Some(cursor));
+        pos.update(Some("s=1;i=2"), true);
+        assert_eq!(read_journal_cursor(&path).as_deref(), Some("s=1;i=2"));
+        // What the agent wrote, read back on its next start.
+        assert_eq!(JournalPosition::new(path.clone()).saved.as_deref(), Some("s=1;i=2"));
+
+        std::fs::write(&path, "s=1; rm -rf /\n").unwrap();
+        assert_eq!(read_journal_cursor(&path), None, "not a cursor");
+        assert_eq!(read_journal_cursor(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn journal_command_resumes_after_a_cursor() {
+        let args = |c: Option<&str>| {
+            journal_command(c).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(args(None), "--follow --all --output=json --lines=0 SYSLOG_FACILITY=4 SYSLOG_FACILITY=10");
+        assert_eq!(
+            args(Some("s=1;i=2")),
+            "--follow --all --output=json --after-cursor=s=1;i=2 SYSLOG_FACILITY=4 SYSLOG_FACILITY=10"
+        );
     }
 
     fn journal_failures(lines: &[String]) -> Vec<String> {
