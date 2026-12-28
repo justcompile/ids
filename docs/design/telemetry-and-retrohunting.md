@@ -215,6 +215,96 @@ A hunt's matches are alerts with `"hunt": "<id>"` and the original event
 time. They go into the same store, and the dashboard shows them, filtered
 apart from real-time alerts.
 
+## Option: one agent per server
+
+Today a server that is monitored fully runs two things:
+
+- **`ids agent`** watches the host: file integrity, logins, and programs
+  started. It runs as root, under `ids-agent`.
+- **`ids sensor`** watches traffic on the server's own interfaces. It runs
+  as the `ids` user, with only `CAP_NET_RAW`, `CAP_BPF` and `CAP_PERFMON`,
+  under `ids-sensor@eth0`. It also holds the eBPF connection monitor that
+  names the process behind each connection.
+
+In the industry, a *sensor* usually means a network monitoring point, often
+on a tap or SPAN port and not on the machine it protects. An *agent* is
+software installed on the endpoint. Our sensor on a server is network
+monitoring done from the host, which is why it holds a host capability
+(the connection monitor), and why it was unclear above where `conn`
+records come from.
+
+**The option:** ship one **agent** per server, with a **network module**
+for that server's own traffic. Keep **`ids sensor`** for places that see
+other machines' traffic: gateways, taps and SPAN ports.
+
+```
+ server:    ids agent ─┬─ host module: FIM, logins, programs started
+                       ├─ network module: this server's interfaces
+                       └─ connection monitor (eBPF)    ─▶ one identity, one
+                                                          alert and telemetry
+ gateway /  ids sensor ── network only                    stream per server
+ tap:
+```
+
+For users, this means:
+
+- one package, one unit and one config to install on each server;
+- one identity per server in the collector and in the records' `host`;
+- one telemetry stream;
+- the connection monitor next to the process monitor, so `conn` records
+  come from the agent (open question 4).
+
+### Privileges: one install, two processes
+
+Merging naively would run the packet parsers as root, because the agent
+needs root for file integrity and the process table. The parsers read
+hostile input, so that is the one real cost. They are fuzzed, but
+fuzzing reduces risk rather than removing it.
+
+The proposal is **one unit, two processes.** The agent starts its network
+module as a child process with:
+
+- the `ids` user;
+- `CAP_NET_RAW`, `CAP_BPF` and `CAP_PERFMON` only;
+- `NoNewPrivileges`.
+
+That is what the sensor unit grants today. The agent supervises the child
+and restarts it if it fails. The two processes talk over a pipe: alerts
+and records go up, and rule reloads and stop go down. Users see one agent;
+network parsing keeps its current privileges.
+
+There is one consequence. Host and network detection run in separate
+engines, as they do today with two units, so no single engine sees both.
+Correlation between host and network events happens on alerts and
+records: at the collector, or in the parent process. Enrichment, such as
+the process behind a connection, already happens in the network process,
+and stays there.
+
+### What changes
+
+- **Config:** `[agent.network]`, with the fields `[sensor]` has today
+  (interfaces, filters, snaplen, `processes`). `[sensor]` stays for
+  `ids sensor`.
+- **CLI:** `ids agent` starts the network module when it is enabled.
+  `ids sensor` is unchanged. `serve --agent` follows the same config.
+- **systemd:** `ids-agent` starts the child with lowered privileges.
+  Dropping user and capabilities in the child needs `CAP_SETUID`,
+  `CAP_SETGID` and `CAP_SETPCAP` in the parent, or systemd starting it
+  instead. That is to be decided by trying both.
+  `ids-sensor@`/`ids-sensor` stay for gateways.
+- **Names:** alerts' `sensor` field and the collector's `sensors` list
+  hold agents too. The JSON field stays `sensor`, for compatibility. The
+  docs and dashboard would say "source" and show the role.
+- **Packaging:** the `.deb`/`.rpm` item in TODO.md gets simpler: one
+  package, with the agent unit enabled and the sensor units installed but
+  not enabled.
+
+### When
+
+It is best decided before phase 2, where `conn` records are added, and
+before packaging. It does not block phase 1, which only touches host
+events.
+
 ## Gaps to close on the way
 
 - **Host identity.** Events carry none. The envelope adds it, and rule
@@ -226,7 +316,8 @@ apart from real-time alerts.
 - **Connections live in the sensor.** The eBPF connection monitor runs in
   the sensor, which only uses it to enrich alerts. Either the sensor emits
   `conn` records, or the agent loads the same program. The agent is the
-  better home if it runs on every server and the sensor does not.
+  better home if it runs on every server and the sensor does not. One
+  agent per server (above) settles this.
 - **Time.** Edge clocks drift. The collector records its own receive time
   next to `ts`, and hunts use `ts`.
 
@@ -286,7 +377,10 @@ independent of the phases above.
    host group.
 3. **Redaction default:** drop or hash, and whether log lines are redacted
    too.
-4. **Where `conn` records come from:** the agent or the sensor (see the
-   gaps above).
-5. **Hunt results:** do they raise notifications, or only appear in the
+4. **One agent per server?** An agent with a network module, and
+   `ids sensor` only for gateways and taps (see the option above). This
+   also decides where `conn` records come from.
+5. **If so, how are privileges split?** One unit and two processes, as
+   proposed. Or two units behind one package, or one root process.
+6. **Hunt results:** do they raise notifications, or only appear in the
    dashboard?
