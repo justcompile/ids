@@ -29,9 +29,11 @@ const ARGS_AT: usize = FILENAME_AT + FILENAME_LEN;
 const ARGS_LEN: usize = 4096;
 const EXEC_LEN: usize = ARGS_AT + ARGS_LEN;
 
-/// The kernel fields the program reads: the global it reads the offset
-/// from, the structure, the field and its size.
-const KERNEL_FIELDS: [(&str, &str, &str, usize); 6] = [
+/// A field a program reads: the global it reads the offset from, the
+/// structure, the field (a path, as in [`Btf::member`]) and its size.
+pub(crate) type Field = (&'static str, &'static str, &'static str, usize);
+
+const KERNEL_FIELDS: [Field; 6] = [
     ("BPRM_FILENAME", "linux_binprm", "filename", 8),
     ("TASK_MM", "task_struct", "mm", 8),
     ("TASK_REAL_PARENT", "task_struct", "real_parent", 8),
@@ -40,13 +42,78 @@ const KERNEL_FIELDS: [(&str, &str, &str, usize); 6] = [
     ("MM_ARG_END", "mm_struct", "arg_end", 8),
 ];
 
-pub struct ExecMonitor {
+/// An eBPF program attached to a raw tracepoint, with the ring buffer it
+/// reports through and its count of events lost when that was full.
+pub(crate) struct Attached {
     /// Owns the program: dropping it detaches it.
     _bpf: Ebpf,
-    events: RingBuf<MapData>,
+    pub(crate) events: RingBuf<MapData>,
     drops: PerCpuArray<MapData, u64>,
     reported_drops: u64,
     last_drop_check: Instant,
+    /// What is lost, for the warning: "program starts", "connections".
+    what: &'static str,
+}
+
+impl Attached {
+    /// Loads `object` with the offsets of `fields` in this kernel, and
+    /// attaches `program` to `tracepoint`. The ring buffer is `ring`; lost
+    /// events are counted in `DROPS`.
+    pub(crate) fn load(
+        object: &[u8],
+        fields: &[Field],
+        program: &str,
+        tracepoint: &str,
+        ring: &str,
+        what: &'static str,
+    ) -> anyhow::Result<Attached> {
+        let raw = std::fs::read("/sys/kernel/btf/vmlinux").context("reading the kernel's BTF")?;
+        let btf = Btf::parse(&raw).context("the kernel's BTF")?;
+        let mut offsets: Vec<(&str, u32)> = Vec::new();
+        for (global, strukt, member, size) in fields {
+            match btf.member(strukt, member)? {
+                (offset, found) if found == *size => offsets.push((global, offset)),
+                (_, found) => anyhow::bail!("{strukt}.{member} is {found} bytes, not {size}"),
+            }
+        }
+        let mut loader = EbpfLoader::new();
+        for (global, offset) in &offsets {
+            loader.override_global(global, offset, true);
+        }
+        let mut bpf = loader.load(object).context("loading the eBPF object")?;
+        let prog: &mut RawTracePoint =
+            bpf.program_mut(program).with_context(|| format!("no program {program}"))?.try_into()?;
+        prog.load().with_context(|| format!("loading {program}"))?;
+        prog.attach(tracepoint).with_context(|| format!("attaching to {tracepoint}"))?;
+        let events = RingBuf::try_from(bpf.take_map(ring).with_context(|| format!("no map {ring}"))?)?;
+        let drops = PerCpuArray::try_from(bpf.take_map("DROPS").context("no map DROPS")?)?;
+        Ok(Attached { _bpf: bpf, events, drops, reported_drops: 0, last_drop_check: Instant::now(), what })
+    }
+
+    /// Waits up to `timeout` for events, and warns every 10 s if some were
+    /// lost.
+    pub(crate) fn wait(&mut self, timeout: Duration) {
+        let mut fds = libc::pollfd { fd: self.events.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: one valid pollfd; the ring buffer outlives the call.
+        unsafe { libc::poll(&mut fds, 1, timeout.as_millis() as libc::c_int) };
+        if self.last_drop_check.elapsed() >= Duration::from_secs(10) {
+            self.last_drop_check = Instant::now();
+            let Ok(per_cpu) = self.drops.get(&0, 0) else { return };
+            let total: u64 = per_cpu.iter().sum();
+            if total > self.reported_drops {
+                tracing::warn!(
+                    "eBPF: {} {} lost because ids read them too slowly",
+                    total - self.reported_drops,
+                    self.what
+                );
+                self.reported_drops = total;
+            }
+        }
+    }
+}
+
+pub struct ExecMonitor {
+    bpf: Attached,
     users: UserNames,
 }
 
@@ -54,45 +121,17 @@ impl ExecMonitor {
     /// Loads and attaches the program. Fails where the kernel is too old,
     /// has no BTF, or the process may not use eBPF.
     pub fn start() -> anyhow::Result<ExecMonitor> {
-        let mut offsets: Vec<(&str, u32)> = Vec::new();
-        let raw = std::fs::read("/sys/kernel/btf/vmlinux").context("reading the kernel's BTF")?;
-        let btf = Btf::parse(&raw).context("the kernel's BTF")?;
-        for (global, strukt, member, size) in KERNEL_FIELDS {
-            match btf.member(strukt, member)? {
-                (offset, found) if found == size => offsets.push((global, offset)),
-                (_, found) => anyhow::bail!("{strukt}.{member} is {found} bytes, not {size}"),
-            }
-        }
-
-        let mut loader = EbpfLoader::new();
-        for (global, offset) in &offsets {
-            loader.override_global(global, offset, true);
-        }
-        let mut bpf = loader.load(OBJECT).context("loading the eBPF object")?;
-        let prog: &mut RawTracePoint = bpf.program_mut("ids_exec").context("no program ids_exec")?.try_into()?;
-        prog.load().context("loading ids_exec")?;
-        prog.attach("sched_process_exec").context("attaching to sched_process_exec")?;
-        let events = RingBuf::try_from(bpf.take_map("EVENTS").context("no map EVENTS")?)?;
-        let drops = PerCpuArray::try_from(bpf.take_map("DROPS").context("no map DROPS")?)?;
-        Ok(ExecMonitor {
-            _bpf: bpf,
-            events,
-            drops,
-            reported_drops: 0,
-            last_drop_check: Instant::now(),
-            users: UserNames::new()?,
-        })
+        let bpf = Attached::load(OBJECT, &KERNEL_FIELDS, "ids_exec", "sched_process_exec", "EVENTS", "program starts")?;
+        Ok(ExecMonitor { bpf, users: UserNames::new()? })
     }
 
     /// Waits up to `timeout` for programs to start, and returns them.
     pub fn poll(&mut self, timeout: Duration) -> Vec<HostEvent> {
-        let mut fds = libc::pollfd { fd: self.events.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd; the ring buffer outlives the call.
-        unsafe { libc::poll(&mut fds, 1, timeout.as_millis() as libc::c_int) };
+        self.bpf.wait(timeout);
         let mut out = Vec::new();
         let mut refreshed_users = false;
-        let ExecMonitor { events, users, .. } = self;
-        while let Some(item) = events.next() {
+        let ExecMonitor { bpf, users } = self;
+        while let Some(item) = bpf.events.next() {
             let Some(exec) = Exec::parse(&item) else { continue };
             tracing::trace!("exec: {exec:?}");
             if exec.err != 0 {
@@ -102,23 +141,7 @@ impl ExecMonitor {
             let user = uid.and_then(|uid| users.name(&uid, &mut refreshed_users));
             out.push(exec.into_event(user));
         }
-        if self.last_drop_check.elapsed() >= Duration::from_secs(10) {
-            self.last_drop_check = Instant::now();
-            self.check_drops();
-        }
         out
-    }
-
-    fn check_drops(&mut self) {
-        let Ok(per_cpu) = self.drops.get(&0, 0) else { return };
-        let total: u64 = per_cpu.iter().sum();
-        if total > self.reported_drops {
-            tracing::warn!(
-                "eBPF: {} program starts lost because ids read them too slowly",
-                total - self.reported_drops
-            );
-            self.reported_drops = total;
-        }
     }
 }
 

@@ -113,34 +113,62 @@ impl<'a> Btf<'a> {
     }
 
     /// The size in bytes of a type, through typedefs and qualifiers.
-    fn size_of(&self, mut id: u32) -> Option<usize> {
-        for _ in 0..32 {
-            let t = self.get(id)?;
-            match t.kind {
-                KIND_INT | KIND_STRUCT | KIND_UNION | KIND_ENUM | KIND_ENUM64 => return Some(t.size_or_type as usize),
-                KIND_PTR => return Some(8),
-                KIND_TYPEDEF | KIND_VOLATILE | KIND_CONST | KIND_RESTRICT | KIND_TYPE_TAG => id = t.size_or_type,
-                _ => return None,
+    fn size_of(&self, id: u32) -> Option<usize> {
+        let t = self.resolve(id)?;
+        match t.kind {
+            KIND_INT | KIND_STRUCT | KIND_UNION | KIND_ENUM | KIND_ENUM64 => Some(t.size_or_type as usize),
+            KIND_PTR => Some(8),
+            KIND_ARRAY => {
+                // Element type, index type, number of elements.
+                let elem = u32_at(self.data, t.extra)?;
+                let n = u32_at(self.data, t.extra + 8)? as usize;
+                self.size_of(elem)?.checked_mul(n)
             }
+            _ => None,
         }
-        None
     }
 
     /// Where `member` is in structure `strukt`, in bytes, and its size. A
     /// member of an unnamed structure or union inside it counts as its own.
+    /// `member` may be a path through structures held inside one another,
+    /// such as `f_path.dentry` in `file` (not through pointers).
     pub fn member(&self, strukt: &str, member: &str) -> anyhow::Result<(u32, usize)> {
-        let t = self
+        let mut t = *self
             .types
             .iter()
             .find(|t| t.kind == KIND_STRUCT && self.name(t.name) == strukt.as_bytes())
             .with_context(|| format!("no struct {strukt} in the kernel's BTF"))?;
-        let (bits, id) =
-            self.find(t, member.as_bytes(), 0).with_context(|| format!("no field {member} in struct {strukt}"))?;
+        let (mut bits, mut id) = (0u32, 0u32);
+        let mut parts = member.split('.').peekable();
+        while let Some(part) = parts.next() {
+            let (b, i) =
+                self.find(&t, part.as_bytes(), 0).with_context(|| format!("no field {member} in struct {strukt}"))?;
+            bits = bits.checked_add(b).context("offset out of range")?;
+            id = i;
+            if parts.peek().is_some() {
+                t = *self
+                    .resolve(id)
+                    .filter(|t| matches!(t.kind, KIND_STRUCT | KIND_UNION))
+                    .with_context(|| format!("{strukt}.{part} is not a structure"))?;
+            }
+        }
         if bits % 8 != 0 {
             bail!("{strukt}.{member} is a bitfield");
         }
         let size = self.size_of(id).with_context(|| format!("size of {strukt}.{member}"))?;
         Ok((bits / 8, size))
+    }
+
+    /// A type, through typedefs and qualifiers.
+    fn resolve(&self, mut id: u32) -> Option<&Type> {
+        for _ in 0..32 {
+            let t = self.get(id)?;
+            match t.kind {
+                KIND_TYPEDEF | KIND_VOLATILE | KIND_CONST | KIND_RESTRICT | KIND_TYPE_TAG => id = t.size_or_type,
+                _ => return Some(t),
+            }
+        }
+        None
     }
 
     fn find(&self, t: &Type, member: &[u8], depth: u32) -> Option<(u32, u32)> {
@@ -247,6 +275,33 @@ mod tests {
         assert!(btf.member("task_struct", "flags").unwrap_err().to_string().contains("bitfield"));
         assert!(btf.member("task_struct", "real_parent").is_err());
         assert!(btf.member("cred", "uid").is_err());
+    }
+
+    /// Like `file.f_path.dentry` and `sock.__sk_common.skc_v6_daddr`.
+    #[test]
+    fn follows_paths_through_named_structs() {
+        // Strings: 1 "long", 6 "path", 11 "dentry", 18 "file", 23 "f_path", 30 "addr", 35 "u8"
+        let raw = build(
+            &["long", "path", "dentry", "file", "f_path", "addr", "u8"],
+            &[
+                (1, info(KIND_INT, 0), 8, &[64]),
+                // 2: struct path { long mnt; long dentry; }
+                (6, info(KIND_STRUCT, 2), 16, &[1, 1, 0, 11, 1, 64]),
+                // 3: typedef struct path path_t
+                (6, info(KIND_TYPEDEF, 0), 2, &[]),
+                // 4: u8, 5: u8[16]
+                (35, info(KIND_INT, 0), 1, &[8]),
+                (0, info(KIND_ARRAY, 0), 0, &[4, 1, 16]),
+                // 6: struct file { long x; path_t f_path; u8 addr[16]; }
+                (18, info(KIND_STRUCT, 3), 40, &[1, 1, 0, 23, 3, 64, 30, 5, 192]),
+            ],
+        );
+        let btf = Btf::parse(&raw).unwrap();
+        assert_eq!(btf.member("file", "f_path.dentry").unwrap(), (16, 8));
+        assert_eq!(btf.member("file", "f_path").unwrap(), (8, 16));
+        assert_eq!(btf.member("file", "addr").unwrap(), (24, 16));
+        assert!(btf.member("file", "addr.x").is_err(), "not a structure");
+        assert!(btf.member("file", "f_path.inode").is_err());
     }
 
     #[test]

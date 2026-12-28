@@ -6,11 +6,14 @@
 //!   `log stream`) and authentication line parsing.
 //! * [`process`] – new-process monitoring by periodic process table diff.
 //! * `ebpf` – new processes from the kernel as they start (Linux).
+//! * [`connections`] – which process opened each TCP connection (Linux), for
+//!   the sensor to name in network alerts.
 //! * [`agent`] – runs the monitors on background threads.
 
 pub mod agent;
 #[cfg(any(target_os = "linux", test))]
 mod btf;
+pub mod connections;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
 pub mod fim;

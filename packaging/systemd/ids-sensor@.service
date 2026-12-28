@@ -1,5 +1,6 @@
 # Network sensor on one interface: systemctl enable --now ids-sensor@eth0
-# Runs as the unprivileged ids user with only the capture capability.
+# Runs as the unprivileged ids user, able to capture packets and to load the
+# eBPF program that names the process behind each connection.
 [Unit]
 Description=ids network sensor on %i
 Documentation=https://github.com/justcompile/ids
@@ -23,6 +24,10 @@ UMask=0077
 
 AmbientCapabilities=CAP_NET_RAW
 CapabilityBoundingSet=CAP_NET_RAW
+# Name the processes behind connections in alerts, through eBPF
+# ([sensor] processes); remove both to go without.
+AmbientCapabilities=CAP_BPF CAP_PERFMON
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -44,6 +49,7 @@ MemoryDenyWriteExecute=yes
 RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+SystemCallFilter=bpf
 SystemCallErrorNumber=EPERM
 
 [Install]

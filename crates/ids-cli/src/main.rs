@@ -527,6 +527,8 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Res
     let drops = Arc::new(AtomicU64::new(0));
     let (tx, rx) = bounded(65_536);
     let cap = spawn_capture(cfg, None, tx, drops.clone())?;
+    // Kept until the engine has stopped.
+    let tracking = ids_host::connections::Tracking::start(cfg.sensor.processes)?;
     let fwd = sinks.forward.clone();
     let log = status_logger("sensor");
     let d2 = drops.clone();
@@ -536,7 +538,7 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Res
         }
         log(s);
     });
-    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, Some(rx), None, updates, on_stats);
+    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, Some(rx), None, updates, on_stats, tracking.enricher());
     wait_for_stop();
     let _ = cap.join();
     let _ = eng.join();
@@ -568,7 +570,7 @@ fn cmd_agent(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Resu
         }
         log(s);
     });
-    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, None, Some(rx), updates, on_stats);
+    let eng = pipeline::spawn_engine(engine, sinks.dispatcher, None, Some(rx), updates, on_stats, None);
     wait_for_stop();
     agent.stop();
     let _ = eng.join();
@@ -652,6 +654,8 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
     let mut threads = Vec::new();
     let mut engine_handle = None;
     let mut host_agent = None;
+    // Kept until the engine has stopped.
+    let mut tracking = None;
     if !roles.is_empty() {
         let rules = pipeline::rules(cfg, explicit_rules)?;
         let (reloader, updates) = origin.reloader(&rules);
@@ -678,6 +682,7 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
             let (tx, rx) = bounded(65_536);
             if opts.sensor.is_some() {
                 threads.push(spawn_capture(cfg, opts.sensor.clone(), tx.clone(), drops.clone())?);
+                tracking = Some(ids_host::connections::Tracking::start(cfg.sensor.processes)?);
             }
             if !opts.replay.is_empty() {
                 threads.push(spawn_replay(opts.replay.clone(), opts.replay_speed, tx));
@@ -698,7 +703,9 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
         let st = state.clone();
         st.touch_sensor(&name, role, None, true);
         let on_stats: StatsFn = Box::new(move |s| st.touch_sensor(&name, role, Some(snapshot_json(s, &drops)), true));
-        engine_handle = Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, updates, on_stats));
+        let enrich = tracking.as_ref().and_then(|t| t.enricher());
+        engine_handle =
+            Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, updates, on_stats, enrich));
     } else {
         tracing::info!("collector only: waiting for remote sensors and agents on /api/ingest");
     }

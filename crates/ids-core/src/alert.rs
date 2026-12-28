@@ -124,8 +124,39 @@ pub struct Alert {
     pub proto: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// For a network alert, the process on this host that made the
+    /// connection, when the sensor could tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<AlertProcess>,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub details: serde_json::Value,
+}
+
+/// The process behind a network alert.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AlertProcess {
+    pub pid: u32,
+    /// The name it gives itself (`comm`), which it can change.
+    pub name: String,
+    /// Its executable's file name, which it cannot change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Its systemd unit, such as `nginx.service`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Its container's id, shortened to 12 characters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// Its control group, from which the unit and container are read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup: Option<String>,
+    /// The connection's address was translated (a container on a bridge
+    /// network): the process was matched by the remote address and the
+    /// time, so it is likely rather than certain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub translated: bool,
 }
 
 fn default_event_type() -> String {
@@ -158,6 +189,7 @@ impl Alert {
             dst_name: None,
             proto: None,
             tags: Vec::new(),
+            process: None,
             details: serde_json::Value::Null,
         }
     }
@@ -232,6 +264,23 @@ impl Alert {
         if let Some(p) = &self.proto {
             s.push_str(&format!(" [{p}]"));
         }
+        if let Some(p) = &self.process {
+            s.push_str(&format!(" by {}[{}]", p.name, p.pid));
+            if let Some(exe) = p.exe.as_deref().filter(|e| !p.name.starts_with(e) && !e.starts_with(&p.name)) {
+                s.push_str(&format!(" (exe {exe})"));
+            }
+            if let Some(user) = &p.user {
+                s.push_str(&format!(" as {user}"));
+            }
+            if let Some(c) = &p.container {
+                s.push_str(&format!(" in container {c}"));
+            } else if let Some(u) = &p.unit {
+                s.push_str(&format!(" in {u}"));
+            }
+            if p.translated {
+                s.push_str(" (through NAT)");
+            }
+        }
         s
     }
 }
@@ -272,5 +321,18 @@ mod tests {
         let back: Alert = serde_json::from_str(&offset).unwrap();
         assert_eq!(crate::util::rfc3339::format(back.timestamp), "2026-12-17T23:26:21.500Z");
         assert!(a.summary().contains("10.0.0.1:1234 -> 10.0.0.2:80"));
+        let mut a = a.clone();
+        a.process = Some(AlertProcess {
+            pid: 42,
+            name: "sshd".into(),
+            exe: Some("nc".into()),
+            user: Some("www-data".into()),
+            unit: Some("nginx.service".into()),
+            ..Default::default()
+        });
+        assert!(a.summary().ends_with(" by sshd[42] (exe nc) as www-data in nginx.service"), "{}", a.summary());
+        a.process.as_mut().unwrap().exe = Some("sshd".into());
+        a.process.as_mut().unwrap().container = Some("3f2a1b2c3d4e".into());
+        assert!(a.summary().ends_with(" by sshd[42] as www-data in container 3f2a1b2c3d4e"), "{}", a.summary());
     }
 }

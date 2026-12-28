@@ -23,11 +23,12 @@
 use aya_ebpf::{
     cty::c_void,
     helpers::{bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid,
-        bpf_probe_read_kernel, generated as gen},
+        generated as gen},
     macros::{map, raw_tracepoint},
     maps::{PerCpuArray, RingBuf},
     programs::RawTracePointContext,
 };
+use ids_ebpf::{field, get};
 
 const FILENAME_LEN: usize = 256;
 /// The arguments are copied up to this many bytes.
@@ -74,16 +75,6 @@ static TASK_TGID: u32 = 0;
 static MM_ARG_START: u32 = 0;
 #[unsafe(no_mangle)]
 static MM_ARG_END: u32 = 0;
-
-/// Reads a value set at load time, which the compiler must not assume.
-fn get(v: &'static u32) -> usize {
-    unsafe { core::ptr::read_volatile(v) as usize }
-}
-
-/// Reads a kernel value `offset` bytes into the structure at `base`.
-unsafe fn field<T>(base: u64, offset: usize) -> Result<T, i32> {
-    unsafe { bpf_probe_read_kernel((base as usize + offset) as *const T).map_err(|e| e as i32) }
-}
 
 /// `sched_process_exec(struct task_struct *p, pid_t old_pid, struct
 /// linux_binprm *bprm)`, in the new program.
@@ -147,12 +138,6 @@ unsafe fn read(bprm: u64, ev: *mut Exec) -> Result<(), i32> {
         (*ev).args_len = len as u32;
     }
     Ok(())
-}
-
-#[cfg(not(test))]
-#[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {}
 }
 
 /// The kernel lets only GPL-compatible programs read user memory.

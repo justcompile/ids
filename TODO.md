@@ -61,7 +61,7 @@ The order agreed for Linux, and what is already decided:
 
 1. ~~**systemd unit.**~~ Done: `packaging/systemd/` (sensor per interface, agent, server), `packaging/install-systemd.sh`, private state directories, and alert logs and baselines created owner-only. Tested on Debian 12 and Rocky 9 (SELinux enforcing).
 2. ~~**eBPF process events.**~~ Done; see above.
-3. **eBPF connection events**, building on the process monitor (`ebpf/`, `crates/ids-host/src/ebpf.rs`): name the process and the container in network alerts. Container: `bpf_get_current_cgroup_id()` and the cgroup's path. The same supported kernels; test on Rocky 9.
+3. ~~**eBPF connection events.**~~ Done; see above. Not yet: UDP and incoming connections, and connection events for host rules (an agent `HostEvent` per connection).
 4. **Capture on several interfaces.** On container hosts, traffic between containers never reaches `eth0`.
 
 Also open: the collector's list of remote sensors (`ServerState.sensors`) has no cap.
@@ -74,7 +74,7 @@ Also open: the collector's list of remote sensors (`ServerState.sensors`) has no
 - [ ] **Run the sensor and host agent as root on Linux** (S). Confirm live capture on a real interface, `/var/log/auth.log` / `/var/log/secure` parsing, and that FIM can read `/etc/sudoers`. Fix what turns up before building on it.
 - [x] **journald reader** (S). Logins from the systemd journal (`journal = "auto"`), so Debian 12 and Amazon Linux 2023, which write no `auth.log` or `secure` by default, are covered.
 - [x] **eBPF process events** (M). Every program as it starts, with its arguments, instead of a poll every 2 s; polling where eBPF is not available.
-- [ ] **eBPF connection events** (M). Every outgoing connection as it happens, and the process (and container) named on network alerts.
+- [x] **eBPF connection events** (M). The sensor names the process, user, systemd unit and container behind each outgoing TCP connection in network alerts (`[sensor] processes`). Containers on a bridge network are matched by remote address and time (`translated`). Tested on Debian 12 and Rocky 9, with podman.
 - [ ] **Capture on several interfaces** (M). On a container host, traffic between containers never reaches `eth0`.
 - [x] **systemd units** (S). `ids-sensor@IFACE`, `ids-agent` and `ids-server` in `packaging/systemd/`, hardened (`systemd-analyze security` 1.5–2.6), installed by `packaging/install-systemd.sh`.
 - [ ] **Packages and a container image** (M). `.deb` and `.rpm` with the units (in `/usr/lib/systemd/system`, the binary in `/usr/bin`), and a Dockerfile (sensor with `--net=host`).

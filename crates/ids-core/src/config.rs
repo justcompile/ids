@@ -90,11 +90,14 @@ pub struct SensorConfig {
     pub bpf: Option<String>,
     pub promiscuous: bool,
     pub snaplen: i32,
+    /// Name the process on this host behind each TCP connection in network
+    /// alerts, from the kernel through eBPF (Linux 5.8 and later).
+    pub processes: Toggle,
 }
 
 impl Default for SensorConfig {
     fn default() -> Self {
-        SensorConfig { interface: None, bpf: None, promiscuous: true, snaplen: 65535 }
+        SensorConfig { interface: None, bpf: None, promiscuous: true, snaplen: 65535, processes: Toggle::Auto }
     }
 }
 
@@ -560,7 +563,7 @@ pub const AUTH_LOG_FILES: [&str; 2] = ["/var/log/auth.log", "/var/log/secure"];
 
 /// A feature to use when the system supports it (`"auto"`), always (`true`,
 /// failing without it) or never (`false`): `journal` in `[agent.logs]`,
-/// `ebpf` in `[agent.process]`.
+/// `ebpf` in `[agent.process]`, `processes` in `[sensor]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Toggle {
     #[default]

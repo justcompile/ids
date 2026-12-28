@@ -66,6 +66,14 @@ sudo ids sensor -i en0                        # alerts to console + alerts.jsonl
 sudo ids sensor -i eth0 --bpf "not port 22"   # with a capture filter
 ```
 
+On Linux the sensor also names the process on its own host behind each TCP connection it makes. The process ID, name, executable, user, systemd unit and container are added to network alerts as `process`:
+
+```
+[HIGH] NET-1010 SQL injection attempt (signature) 10.0.0.5:47620 -> 10.0.0.9:8080 [tcp] by sshd[3213] (exe python3.9) as www-data in nginx.service
+```
+
+The kernel reports each connection as it is made, through eBPF. That needs root or `CAP_BPF` and `CAP_PERFMON`, and Linux 5.8 or later with BTF. With `processes = "auto"` in `[sensor]` (the default) the sensor goes without where that is not possible; `true` makes it fail instead, and `false` turns it off. A process that renames itself is still recognised by its executable (`exe`), as above.
+
 ### Host agent
 
 ```sh
@@ -115,7 +123,7 @@ The script installs the binary in `/usr/local/bin` (a second argument changes th
 
 | Unit | Runs as | Can |
 |---|---|---|
-| `ids-sensor@IFACE` | `ids` | capture packets (`CAP_NET_RAW`), nothing else |
+| `ids-sensor@IFACE` | `ids` | capture packets (`CAP_NET_RAW`), and see which process makes each connection through eBPF (`CAP_BPF`, `CAP_PERFMON`) |
 | `ids-agent` | root | read every file and process (`CAP_DAC_READ_SEARCH`, `CAP_SYS_PTRACE`), and watch programs start through eBPF (`CAP_BPF`, `CAP_PERFMON`); the file system is read-only to it |
 | `ids-server` | `ids` | listen on `server.listen` (a port below 1024 needs `CAP_NET_BIND_SERVICE` added) |
 
@@ -261,6 +269,8 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
   "dst_ip": "10.0.0.10", "dst_port": 80,
   "proto": "tcp",
   "tags": ["web", "sqli", "initial-access", "T1190"],
+  "process": { "pid": 3213, "name": "curl", "exe": "curl", "user": "deploy",
+               "unit": "backup.service", "cgroup": "/system.slice/backup.service" },
   "details": {
     "http": { "method": "GET", "uri": "/products.php?id=1%20UNION%20SELECT%20username,password%20FROM%20users--",
               "host": "10.0.0.10", "user_agent": "sqlmap/1.7.2#stable (https://sqlmap.org)" },
@@ -269,6 +279,8 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
   }
 }
 ```
+
+`process` is present on network alerts about a TCP connection made by a process on the sensor's own host, when the sensor could tell which one (Linux only). For a process in a container it has `container` (the 12-character ID) instead of `unit`. `translated: true` means the connection's address was translated on its way out, as for a container on a bridge network. That process was matched by the remote address and the time alone, so the match is likely but not certain.
 
 ## HTTP API
 
@@ -324,6 +336,7 @@ Memory is bounded. Ordinary traffic needs about 30 MB; every per-host, per-flow 
 - **No TLS decryption.** For encrypted traffic, detection relies on metadata: the server name and JA4 fingerprint from the ClientHello (TLS and QUIC), flows, DNS, beaconing and anomalies. Encrypted Client Hello (ECH) hides the real server name behind a public one (`sni` is then e.g. `cloudflare-ech.com`); the DNS lookup before the connection usually still names it (`dst_name`), unless the client also uses DNS over HTTPS or TLS, which NET-1073 and NET-1074 flag. Chrome sends a decoy ECH extension on most connections, so `ech: true` alone does not mean the name is hidden.
 - **Without eBPF, process monitoring polls** the process table every 2 s, so programs that run for less than that can be missed. That is the case on macOS, on Linux kernels without what it needs (5.8 or later, with BTF; Rocky 8 and Amazon Linux 2 are not supported), and when the agent is not root.
 - **Command lines are cut at 4 KB** (with `...` at the end) when eBPF reports them. A program that exits within a few milliseconds and was started by path relative to the current directory, or by `fexecve`, is reported with the path as given (`./x`, `/dev/fd/3`) rather than the full one.
+- **Only outgoing TCP connections are attributed** to a process in network alerts. UDP traffic (DNS, QUIC) and connections made to the host carry no `process`. A connection that started before the sensor carries none either.
 - **The dashboard is read-only but unauthenticated.** It binds to `127.0.0.1` by default. Expose it through a reverse proxy with authentication, and always set `server.token` when ingest is reachable from other machines.
 
 ## Development
@@ -350,9 +363,9 @@ The included libpcap does not get the distribution's security updates; its versi
 
 ### eBPF
 
-The kernel side of the process monitor is in `ebpf/`, a separate crate built for the BPF target. Its compiled object, `crates/ids-host/bpf/process.o` (5 KB), is committed, so building ids needs only stable Rust. After changing `ebpf/`, run `make ebpf`, which builds it in a Debian container with a pinned nightly Rust and bpf-linker, and commit the object with the change. CI rebuilds it and fails if the two differ, then loads it into the runner's kernel as root.
+The kernel side of the process and connection monitors is in `ebpf/`, a separate crate built for the BPF target. Its compiled objects, `crates/ids-host/bpf/process.o` and `connect.o` (4 and 8 KB), are committed, so building ids needs only stable Rust. After changing `ebpf/`, run `make ebpf`, which builds it in a Debian container with a pinned nightly Rust and bpf-linker, and commit the objects with the change. CI rebuilds them and fails if they differ, then loads them into the runner's kernel as root.
 
-The same object serves x86_64 and arm64 and every kernel since 5.8. Where the kernel keeps the few fields it reads (in `task_struct`, `mm_struct` and `linux_binprm`) differs between kernels, so ids looks them up in the kernel's BTF (`/sys/kernel/btf/vmlinux`) when loading it. The kernel only lets GPL-compatible programs read process memory, so `ebpf/` is licensed MIT or GPL-2.0, and the object declares `Dual MIT/GPL`.
+The same objects serve x86_64 and arm64 and every kernel since 5.8. Where the kernel keeps the few fields they read (in `task_struct`, `mm_struct`, `sock` and others) differs between kernels, so ids looks them up in the kernel's BTF (`/sys/kernel/btf/vmlinux`) when loading them. The kernel only lets GPL-compatible programs read its memory, so `ebpf/` is licensed MIT or GPL-2.0, and the objects declare `Dual MIT/GPL`.
 
 ### Continuous integration
 

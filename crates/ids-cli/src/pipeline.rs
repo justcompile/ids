@@ -6,6 +6,7 @@ use ids_core::config::Config;
 use ids_core::sink::{AlertSink, ConsoleSink, Dispatcher, ForwardSink, JsonLinesSink};
 use ids_core::HostEvent;
 use ids_detect::{load_rules, Engine, EngineSnapshot, RuleSet};
+use ids_host::connections::Enricher;
 use ids_net::Packet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -75,8 +76,10 @@ pub fn sinks(cfg: &Config, opts: SinkOptions) -> anyhow::Result<Sinks> {
 pub type StatsFn = Box<dyn Fn(&EngineSnapshot) + Send>;
 
 /// Runs the engine on its own thread, fed by packet and host-event channels.
-/// `updates` delivers reloaded rules, applied between two events.
-/// Returns the engine when both channels are closed.
+/// `updates` delivers reloaded rules, applied between two events. `enrich`
+/// adds what the engine cannot know (the process behind a connection) to
+/// each alert before it is sent. Returns the engine when both channels are
+/// closed.
 pub fn spawn_engine(
     mut engine: Engine,
     dispatcher: Arc<Dispatcher>,
@@ -84,6 +87,7 @@ pub fn spawn_engine(
     host: Option<Receiver<HostEvent>>,
     mut updates: Receiver<Update>,
     on_stats: StatsFn,
+    mut enrich: Option<Enricher>,
 ) -> JoinHandle<Engine> {
     std::thread::Builder::new()
         .name("ids-engine".into())
@@ -119,7 +123,10 @@ pub fn spawn_engine(
                     },
                     default(Duration::from_millis(500)) => {}
                 }
-                for a in out.drain(..) {
+                for mut a in out.drain(..) {
+                    if let Some(e) = &mut enrich {
+                        e(&mut a);
+                    }
                     dispatcher.dispatch(a);
                 }
                 if last_stats.elapsed() >= Duration::from_secs(2) {
@@ -137,7 +144,10 @@ pub fn spawn_engine(
                 }
             }
             engine.flush(&mut out);
-            for a in out.drain(..) {
+            for mut a in out.drain(..) {
+                if let Some(e) = &mut enrich {
+                    e(&mut a);
+                }
                 dispatcher.dispatch(a);
             }
             on_stats(&engine.snapshot());
