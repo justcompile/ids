@@ -24,7 +24,8 @@ agent:
   # journal position, alerts.jsonl), in host/ and network/.
   stateDir: /var/lib/ids
   # Name the pods in alerts (namespace, pod, workload, container): the host
-  # container watches its node's pods, with get, list and watch on pods.
+  # container watches its node's pods, with get, list and watch on pods, and
+  # the network container asks it over a socket ([kubernetes] socket).
   podNames: true
   # Every node, the control plane included.
   tolerations:
@@ -71,3 +72,8 @@ config: |
   [agent]
   # The node's file system, mounted by the chart.
   root = "/host"
+
+  # The host container, which watches the node's pods (agent.podNames),
+  # answers the network container's questions about them here.
+  [kubernetes]
+  socket = "/run/ids/pods.sock"

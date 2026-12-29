@@ -301,7 +301,9 @@ The complications:
    network alerts. Host rules can match on `container` and `pod_uid`. The
    `host` container watches its node's pods (`[kubernetes]`, a list then a
    watch, with `get`, `list` and `watch` on pods only), and host alerts carry
-   `process.k8s`. Left: the `network` container asking `host` for names.
+   `process.k8s`. The `network` container asks it over a Unix socket in a
+   shared `emptyDir` (`[kubernetes] socket`), so network alerts carry them
+   too. **Phase 1 is done.**
 2. **Image, DaemonSet, chart, on kind.** Kind runs on a developer's
    machine and in CI, so it is the first target. Done when `helm install`
    on kind (kindnet), and then on kind with Calico, produces alerts from pod

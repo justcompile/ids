@@ -162,7 +162,7 @@ The chart in `deploy/helm/ids` runs ids alongside any CNI. It runs a collector (
 
 Both use the node's process and network namespaces, so the namespace must allow privileged pods (`pod-security.kubernetes.io/enforce: privileged`). Set `agent.network.interfaces` for the CNI: `veth*` (kindnet, the default), `cali*` (Calico), `lxc*` (Cilium) or `cni0` (Flannel). `make image kind-test` checks the whole thing on a kind cluster, and CI runs it.
 
-Host alerts about a process in a pod name it: `HOST-2003 … by probe[4242] (exe /tmp/probe) as root in pod shop/checkout-7d9c5-x2f4q (container app)`, with its workload (`Deployment/checkout`) in the JSON. Only the `host` container has an API token (`agent.podNames`, on by default), so network alerts name the container and pod UID but not yet the pod; that is next, in [docs/design/kubernetes.md](docs/design/kubernetes.md).
+Alerts about a process in a pod name it: `HOST-2003 … by probe[4242] (exe /tmp/probe) as root in pod shop/checkout-7d9c5-x2f4q (container app)`, with its workload (`Deployment/checkout`) in the JSON. Only the `host` container has an API token (`agent.podNames`, on by default): the `network` container asks it for names over a Unix socket in a volume the two share (`[kubernetes] socket`). What comes next is in [docs/design/kubernetes.md](docs/design/kubernetes.md).
 
 Whichever way ids runs, it creates its alert log and baselines readable by their owner only, because alerts quote log lines and the file-integrity baseline lists the system's sensitive files. An existing file keeps its permissions, for example if a log shipper was given access.
 

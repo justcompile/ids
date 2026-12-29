@@ -186,6 +186,10 @@ alert_every_secs = 3600       # one alert per host and indicator per hour
 enabled = "auto"
 # This node's name; default $NODE_NAME.
 # node = "worker-3"
+# A Unix socket between a process that can ask the API, which answers there,
+# and one that cannot, which asks there: in the chart, the agent's host and
+# network containers.
+# socket = "/run/ids/pods.sock"
 
 # ---------------------------------------------------------------------- agent
 # Path defaults depend on the OS (macOS vs Linux); these are the Linux ones.

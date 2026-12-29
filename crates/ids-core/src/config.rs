@@ -471,6 +471,10 @@ pub struct KubernetesConfig {
     /// This node's name; default `$NODE_NAME` (the chart sets it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// A Unix socket for pod names, between a process that can ask the API
+    /// (it answers there) and one that cannot (it asks there).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub socket: Option<PathBuf>,
 }
 
 impl KubernetesConfig {

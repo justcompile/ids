@@ -85,6 +85,8 @@ spec:
             - { name: tmp, mountPath: /tmp }
             {{- if .Values.agent.podNames }}
             - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            # Where it answers the network container for pod names.
+            - { name: pod-names, mountPath: /run/ids }
             {{- end }}
         {{- end }}
         {{- if .Values.agent.network.enabled }}
@@ -122,6 +124,10 @@ spec:
             - { name: config, mountPath: /etc/ids, readOnly: true }
             - { name: state-network, mountPath: /var/lib/ids }
             - { name: cgroup, mountPath: /sys/fs/cgroup, readOnly: true }
+            {{- if and .Values.agent.host.enabled .Values.agent.podNames }}
+            # Asks the host container for pod names, having no token itself.
+            - { name: pod-names, mountPath: /run/ids, readOnly: true }
+            {{- end }}
             - { name: tmp, mountPath: /tmp }
         {{- end }}
       volumes:
@@ -138,6 +144,8 @@ spec:
         - name: tmp
           emptyDir: {}
         {{- if and .Values.agent.host.enabled .Values.agent.podNames }}
+        - name: pod-names
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
         # What automounting would give, for the host container alone.
         - name: api-token
           projected:
