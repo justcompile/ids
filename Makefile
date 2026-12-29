@@ -10,6 +10,7 @@ TARGET  ?= tls
 FUZZ_SECS ?= 60
 CONTAINER ?= $(shell command -v podman || command -v docker)
 IMAGE   ?= localhost/ids:dev
+CNI     ?= kindnet
 DISTROS ?= docker.io/rockylinux/rockylinux:9 docker.io/rockylinux/rockylinux:10 \
            docker.io/library/amazonlinux:2023 docker.io/library/debian:12 docker.io/library/debian:13
 FUZZ_TARGETS := capture decode dns http tls tls_assembler stream quic engine intel
@@ -56,8 +57,8 @@ linux-test: ## Run target/linux/ids on each supported distribution
 image: linux ## Build the container image $(IMAGE) from target/linux/ids
 	$(CONTAINER) build -f packaging/Containerfile -t $(IMAGE) .
 
-kind-test: ## Deploy $(IMAGE) to a kind cluster and check its alerts (KEEP=1 keeps the cluster)
-	CONTAINER="$(CONTAINER)" IMAGE="$(IMAGE)" deploy/kind/test.sh
+kind-test: ## Deploy $(IMAGE) to a kind cluster and check its alerts (CNI=calico; KEEP=1 keeps the cluster)
+	CONTAINER="$(CONTAINER)" IMAGE="$(IMAGE)" CNI="$(CNI)" deploy/kind/test.sh
 
 $(BIN): $(shell find crates -name '*.rs' -o -name '*.toml' -o -name '*.html') Cargo.toml
 	$(CARGO) build --release
