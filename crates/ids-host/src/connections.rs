@@ -5,6 +5,7 @@
 //! The kernel side is `ebpf/src/bin/connect.rs`, built into
 //! `bpf/connect.o` by `make ebpf`; see the comments there.
 
+use crate::cgroups::{Cgroups, Placement};
 use crate::process::UserNames;
 use ids_core::{Alert, AlertProcess, AlertSource};
 use jiff::{SignedDuration, Timestamp};
@@ -180,10 +181,7 @@ impl ConnTable {
                 if refreshed && !before {
                     self.users_read = Some(Instant::now());
                 }
-                let cgroup = self.cgroups.path(cgroup, &group);
-                // The unit and container from the whole path where it is
-                // known, else from the group's own name.
-                let (unit, container) = unit_and_container(cgroup.as_deref().unwrap_or(&group));
+                let Placement { cgroup, unit, container, pod_uid } = Placement::of(self.cgroups.path(cgroup), &group);
                 let process = AlertProcess {
                     pid,
                     name: comm,
@@ -191,6 +189,7 @@ impl ConnTable {
                     user,
                     unit,
                     container,
+                    pod_uid,
                     cgroup,
                     translated: false,
                 };
@@ -333,86 +332,6 @@ impl ConnTable {
         }
         found.map(|c| AlertProcess { translated: true, ..c.process.clone() })
     }
-}
-
-/// Control group paths by id: a cgroup's id is its directory's inode
-/// number in the cgroup v2 file system.
-struct Cgroups {
-    root: PathBuf,
-    paths: HashMap<u64, String>,
-    /// The last two parts of the groups' paths, as the kernel names them.
-    names: std::collections::HashSet<String>,
-    last_scan: Option<Instant>,
-}
-
-impl Cgroups {
-    fn new(root: PathBuf) -> Cgroups {
-        Cgroups { root, paths: HashMap::new(), names: Default::default(), last_scan: None }
-    }
-
-    /// The path of control group `id`, whose own name is `name`. A group
-    /// not seen before (a transient unit, a container just started) is
-    /// looked for again at most every 5 s, unless its name is new too; it
-    /// may be gone already.
-    fn path(&mut self, id: u64, name: &str) -> Option<String> {
-        if id == 0 {
-            return None;
-        }
-        if !self.paths.contains_key(&id) {
-            let new_name = !name.is_empty() && !self.names.contains(name);
-            let due = self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-            let soon = self.last_scan.is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
-            if due || (new_name && soon) {
-                self.scan();
-            }
-        }
-        self.paths.get(&id).cloned()
-    }
-
-    fn scan(&mut self) {
-        use std::os::unix::fs::MetadataExt;
-        self.last_scan = Some(Instant::now());
-        self.paths.clear();
-        self.names.clear();
-        let walk = walkdir::WalkDir::new(&self.root).max_depth(16).into_iter();
-        for entry in walk.filter_entry(|e| e.file_type().is_dir()).flatten() {
-            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
-            let Ok(rel) = entry.path().strip_prefix(&self.root) else { continue };
-            self.paths.insert(meta.ino(), format!("/{}", rel.to_string_lossy()));
-            self.names.insert(last_two(rel));
-        }
-    }
-}
-
-/// `system.slice/nginx.service` for `/system.slice/nginx.service`.
-fn last_two(path: &std::path::Path) -> String {
-    let parts: Vec<_> = path.iter().map(|p| p.to_string_lossy()).collect();
-    parts[parts.len().saturating_sub(2)..].join("/")
-}
-
-/// The systemd unit and the container a control group belongs to, such as
-/// `/system.slice/nginx.service` or
-/// `/system.slice/docker-<64 hex digits>.scope`.
-fn unit_and_container(path: &str) -> (Option<String>, Option<String>) {
-    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
-    let is_id = |s: &str| s.len() == 64 && hex(s);
-    let parts = || path.split('/').filter(|p| !p.is_empty());
-    // docker-, cri-containerd-, crio-, libpod-<id>.scope; or a directory
-    // named by the id (the cgroupfs driver).
-    let container = parts().find_map(|part| {
-        let id = part.strip_suffix(".scope").and_then(|s| s.rsplit_once('-')).map(|(_, id)| id);
-        // The kernel's name for a group, cut short (`cri-containerd-` and
-        // 48 digits): its start is the short id.
-        let cut = (part.len() == GROUP_LEN - 1).then(|| part.rsplit_once('-')).flatten().map(|(_, id)| id);
-        let cut = cut.filter(|id| id.len() >= 12 && hex(id));
-        id.filter(|id| is_id(id)).or(cut).or(Some(part).filter(|p| is_id(p))).map(|id| id[..12].to_string())
-    });
-    // Inside a container, units are the container's own.
-    let unit = container
-        .is_none()
-        .then(|| parts().rev().find(|p| p.ends_with(".service") || p.ends_with(".scope")).map(str::to_string))
-        .flatten();
-    (unit, container)
 }
 
 #[cfg(target_os = "linux")]
@@ -766,36 +685,6 @@ mod tests {
         assert!(t.open.len() <= MAX_CONNS && t.by_ports.len() <= MAX_CONNS);
     }
 
-    #[test]
-    fn reads_units_and_containers_from_cgroups() {
-        let id = "3f2a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8";
-        let cases = [
-            ("/system.slice/nginx.service", Some("nginx.service"), None),
-            ("/user.slice/user-1000.slice/session-3.scope", Some("session-3.scope"), None),
-            (&format!("/system.slice/docker-{id}.scope") as &str, None, Some("3f2a1b2c3d4e")),
-            (&format!("/kubepods.slice/kubepods-pod1.slice/cri-containerd-{id}.scope"), None, Some("3f2a1b2c3d4e")),
-            (&format!("/docker/{id}"), None, Some("3f2a1b2c3d4e")),
-            (&format!("/system.slice/docker-{id}.scope/init.scope"), None, Some("3f2a1b2c3d4e")),
-            ("/", None, None),
-            // As the kernel names a group the scan has not found: cut to
-            // 63 bytes.
-            (&format!("libpod-{id}.scope/container"), None, Some("3f2a1b2c3d4e")),
-            (&format!("libpod-{id}.scope")[..63], None, Some("3f2a1b2c3d4e")),
-            (
-                &format!("kubelet-kubepods-besteffort-pod1.slice/{}", &format!("cri-containerd-{id}.scope")[..63]),
-                None,
-                Some("3f2a1b2c3d4e"),
-            ),
-            // Not cut: a name that happens to end in digits.
-            ("system.slice/user-1000abcdef12.scope", Some("user-1000abcdef12.scope"), None),
-            ("system.slice/nginx.service", Some("nginx.service"), None),
-        ];
-        for (path, unit, container) in cases {
-            let (u, c) = unit_and_container(path);
-            assert_eq!((u.as_deref(), c.as_deref()), (unit, container), "{path}");
-        }
-    }
-
     /// Loads the program into the running kernel: run as root with
     /// `cargo test -p ids-host -- --ignored ebpf` (as CI's eBPF job does).
     #[cfg(target_os = "linux")]
@@ -819,24 +708,5 @@ mod tests {
         assert_eq!(p.user.as_deref(), Some("root"));
         assert!(p.cgroup.is_some(), "cgroup");
         assert!(!p.translated);
-    }
-
-    #[test]
-    fn finds_cgroups_by_inode() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("system.slice/nginx.service")).unwrap();
-        let ino = std::fs::metadata(dir.path().join("system.slice/nginx.service")).unwrap().ino();
-        let mut c = Cgroups::new(dir.path().to_path_buf());
-        assert_eq!(c.path(ino, "system.slice/nginx.service").as_deref(), Some("/system.slice/nginx.service"));
-        assert_eq!(c.path(std::fs::metadata(dir.path()).unwrap().ino(), "").as_deref(), Some("/"));
-        assert_eq!(c.path(1, "system.slice/nginx.service"), None);
-        // A new group, just after a scan: looked for at once, by its name.
-        std::thread::sleep(Duration::from_millis(150));
-        std::fs::create_dir_all(dir.path().join("system.slice/run-u7.service")).unwrap();
-        let ino = std::fs::metadata(dir.path().join("system.slice/run-u7.service")).unwrap().ino();
-        assert_eq!(c.path(ino, "system.slice/run-u7.service").as_deref(), Some("/system.slice/run-u7.service"));
-        assert_eq!(last_two(std::path::Path::new("a/b/c")), "b/c");
-        assert_eq!(last_two(std::path::Path::new("a")), "a");
     }
 }

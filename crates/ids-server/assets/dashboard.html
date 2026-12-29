@@ -394,7 +394,7 @@ function matches(a) {
   const q = f.q.trim().toLowerCase();
   if (q) {
     const p = a.process || {};
-    const hay = [a.rule_id, a.title, a.description, a.src_ip, a.dst_ip, a.dst_name, p.name, p.exe, p.user, p.unit, p.container, ...(a.tags || [])].filter(Boolean).join("\n").toLowerCase();
+    const hay = [a.rule_id, a.title, a.description, a.src_ip, a.dst_ip, a.dst_name, p.name, p.exe, p.user, p.unit, p.container, p.pod_uid, ...(a.tags || [])].filter(Boolean).join("\n").toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
@@ -655,9 +655,11 @@ function openDrawer(a) {
     const p = a.process;
     const exe = p.exe && p.exe !== p.name ? ` · executable ${p.exe}` : "";
     const nat = p.translated ? " · likely: matched through NAT by address and time" : "";
-    add("Process", el("span", { class: "mono", text: `${p.name} (pid ${p.pid})${exe}${nat}`, title: "The process on the sensor's host that made the connection" }));
+    const what = a.source === "host" ? "The process the alert is about" : "The process on the sensor's host that made the connection";
+    add("Process", el("span", { class: "mono", text: `${p.name} (pid ${p.pid})${exe}${nat}`, title: what }));
     add("User", p.user);
     if (p.container || p.unit) add(p.container ? "Container" : "Unit", el("span", { class: "mono", text: p.container || p.unit || "", title: p.cgroup || null }));
+    add("Pod", p.pod_uid ? el("span", { class: "mono", text: p.pod_uid, title: "The Kubernetes pod's UID" }) : null);
   }
   add("Tags", (a.tags || []).length ? el("span", {}, ...a.tags.map(tagPill)) : null);
   add("Description", a.description);

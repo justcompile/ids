@@ -22,8 +22,8 @@
 
 use aya_ebpf::{
     cty::c_void,
-    helpers::{bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid,
-        generated as gen},
+    helpers::{bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task,
+        bpf_get_current_uid_gid, generated as gen},
     macros::{map, raw_tracepoint},
     maps::{PerCpuArray, RingBuf},
     programs::RawTracePointContext,
@@ -53,6 +53,9 @@ pub struct Exec {
     filename: [u8; FILENAME_LEN],
     /// Each argument followed by a NUL, as in `/proc/PID/cmdline`.
     args: [u8; ARGS_LEN],
+    /// Its cgroup's id: the inode number of the cgroup's directory, from
+    /// which ids reads its unit, container and pod.
+    cgroup: u64,
 }
 
 #[map]
@@ -98,6 +101,7 @@ pub fn ids_exec(ctx: RawTracePointContext) -> i32 {
         (*ev).flags = 0;
         (*ev).err = 0;
         (*ev)._pad = 0;
+        (*ev).cgroup = bpf_get_current_cgroup_id();
         (*ev).filename[0] = 0;
         if let Err(e) = read(bprm, ev) {
             (*ev).err = e;

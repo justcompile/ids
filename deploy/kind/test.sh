@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Deploys ids to a kind cluster with the Helm chart and checks what it reports
 # from a pod's activity:
-#   - a network alert (a scanner's user agent), naming the process and the
-#     container that made the connection;
-#   - a host alert (a program run from /tmp).
+#   - a network alert (a scanner's user agent), naming the process, the
+#     container and the pod that made the connection;
+#   - a host alert (a program run from /tmp), naming its container and pod.
 #
 # Usage: make image kind-test, or deploy/kind/test.sh. Environment:
 #   IMAGE      the image to load (default localhost/ids:dev)
@@ -98,28 +98,31 @@ k -n default wait pod/ids-probe --for=jsonpath='{.status.phase}'=Succeeded --tim
 container=$(k -n default get pod ids-probe -o jsonpath='{.status.containerStatuses[0].containerID}')
 container=${container#*://}
 container=${container:0:12}
-echo "probe container: $container"
+pod=$(k -n default get pod ids-probe -o jsonpath='{.metadata.uid}')
+echo "probe container: $container, pod: $pod"
 
 log "checking the collector's alerts"
 check='
 import json, sys
-want, node = sys.argv[1], sys.argv[2]
+want, pod, node = sys.argv[1], sys.argv[2], sys.argv[3]
 alerts = json.load(sys.stdin)["alerts"]
 def show(a):
     p = a.get("process") or {}
-    return "%s %s (sensor %s, process %s, container %s)" % (
-        a["rule_id"], a["title"], a["sensor"], p.get("name"), p.get("container"))
+    return "%s %s (sensor %s, process %s, container %s, pod %s)" % (
+        a["rule_id"], a["title"], a["sensor"], p.get("name"), p.get("container"), p.get("pod_uid"))
 for a in alerts:
     print("  " + show(a))
-net = [a for a in alerts if a["rule_id"] == "NET-1004"]
-host = [a for a in alerts if a["rule_id"] == "HOST-2003" and "/tmp/probe" in json.dumps(a)]
-named = [a for a in net if (a.get("process") or {}).get("container") == want]
-ok = bool(named) and bool(host) and all(a["sensor"] == node for a in named + host)
-print("network alert naming the container:", bool(named), "| host alert:", bool(host))
+def placed(a):
+    p = a.get("process") or {}
+    return p.get("container") == want and p.get("pod_uid") == pod and a["sensor"] == node
+net = [a for a in alerts if a["rule_id"] == "NET-1004" and placed(a)]
+host = [a for a in alerts if a["rule_id"] == "HOST-2003" and placed(a) and "/tmp/probe" in json.dumps(a)]
+print("naming the probe container and pod: network alert", bool(net), "| host alert", bool(host))
+ok = bool(net) and bool(host)
 sys.exit(0 if ok else 1)
 '
 for _ in $(seq 30); do
-    if api "/api/alerts?limit=100" | py "$check" "$container" "$node" >"$work/result"; then
+    if api "/api/alerts?limit=100" | py "$check" "$container" "$pod" "$node" >"$work/result"; then
         cat "$work/result"
         log "ok"
         exit 0

@@ -13,6 +13,7 @@
 pub mod agent;
 #[cfg(any(target_os = "linux", test))]
 mod btf;
+pub mod cgroups;
 pub mod connections;
 #[cfg(target_os = "linux")]
 pub mod ebpf;

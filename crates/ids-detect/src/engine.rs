@@ -380,6 +380,7 @@ impl Engine {
             };
             if let Some(count) = fire {
                 let mut a = rule.alert(ev);
+                a.process = ev.alert_process();
                 if let Some(c) = count {
                     a = a.detail("match_count", c);
                 }

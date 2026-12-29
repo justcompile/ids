@@ -6,6 +6,7 @@
 //! by `make ebpf`; see the comments there.
 
 use crate::btf::Btf;
+use crate::cgroups::{Cgroups, Placement};
 use crate::process::UserNames;
 use anyhow::Context;
 use aya::maps::{MapData, PerCpuArray, RingBuf};
@@ -27,7 +28,8 @@ const FILENAME_AT: usize = 48;
 const FILENAME_LEN: usize = 256;
 const ARGS_AT: usize = FILENAME_AT + FILENAME_LEN;
 const ARGS_LEN: usize = 4096;
-const EXEC_LEN: usize = ARGS_AT + ARGS_LEN;
+const CGROUP_AT: usize = ARGS_AT + ARGS_LEN;
+const EXEC_LEN: usize = CGROUP_AT + 8;
 
 /// A field a program reads: the global it reads the offset from, the
 /// structure, the field (a path, as in [`Btf::member`], or several
@@ -119,6 +121,7 @@ impl Attached {
 pub struct ExecMonitor {
     bpf: Attached,
     users: UserNames,
+    cgroups: Cgroups,
 }
 
 impl ExecMonitor {
@@ -126,7 +129,7 @@ impl ExecMonitor {
     /// has no BTF, or the process may not use eBPF.
     pub fn start() -> anyhow::Result<ExecMonitor> {
         let bpf = Attached::load(OBJECT, &KERNEL_FIELDS, "ids_exec", "sched_process_exec", "EVENTS", "program starts")?;
-        Ok(ExecMonitor { bpf, users: UserNames::new()? })
+        Ok(ExecMonitor { bpf, users: UserNames::new()?, cgroups: Cgroups::new("/sys/fs/cgroup".into()) })
     }
 
     /// Waits up to `timeout` for programs to start, and returns them.
@@ -134,7 +137,7 @@ impl ExecMonitor {
         self.bpf.wait(timeout);
         let mut out = Vec::new();
         let mut refreshed_users = false;
-        let ExecMonitor { bpf, users } = self;
+        let ExecMonitor { bpf, users, cgroups } = self;
         while let Some(item) = bpf.events.next() {
             let Some(exec) = Exec::parse(&item) else { continue };
             tracing::trace!("exec: {exec:?}");
@@ -143,7 +146,10 @@ impl ExecMonitor {
             }
             let uid = exec.uid.to_string().parse::<sysinfo::Uid>().ok();
             let user = uid.and_then(|uid| users.name(&uid, &mut refreshed_users));
-            out.push(exec.into_event(user));
+            // By id in /sys/fs/cgroup. Not from /proc/PID: in a nested PID
+            // namespace (a kind node), the kernel's PIDs are not those.
+            let place = Placement::of(cgroups.path(exec.cgroup), "");
+            out.push(exec.into_event(user, place));
         }
         out
     }
@@ -161,6 +167,7 @@ struct Exec {
     truncated: bool,
     /// The kernel side could not read everything (an errno, negated).
     err: i32,
+    cgroup: u64,
 }
 
 impl Exec {
@@ -185,29 +192,39 @@ impl Exec {
                 .collect(),
             truncated: u32_at(data, 20)? & FLAG_TRUNCATED != 0,
             err: u32_at(data, ERR_AT)? as i32,
+            cgroup: u64::from_ne_bytes(data.get(CGROUP_AT..CGROUP_AT + 8)?.try_into().ok()?),
         })
     }
 
-    fn into_event(self, user: Option<String>) -> HostEvent {
+    fn into_event(self, user: Option<String>, place: Placement) -> HostEvent {
         let mut args = self.args;
         if self.truncated {
             args.push("...".into());
         }
         let pid = self.pid;
+        // /proc/PID is this process only where ids shares the kernel's PID
+        // namespace, as on a host or in a pod with hostPID on a real node; in
+        // a kind node it is another one, or none.
+        let proc = same_process(pid, &self.comm);
         HostEvent::ProcessStart {
             ts: Timestamp::now(),
             pid,
-            ppid: Some(self.ppid).filter(|p| *p != 0).or_else(|| proc_ppid(pid)),
+            ppid: Some(self.ppid).filter(|p| *p != 0).or_else(|| proc.then(|| proc_ppid(pid)).flatten()),
             name: if self.comm.is_empty() { base_name(&self.filename).to_string() } else { self.comm },
             // The kernel's path is relative for `./x`, and `/dev/fd/N` for
             // `fexecve` (as sudo does): /proc has the file, while the
             // program runs.
-            exe: std::fs::read_link(format!("/proc/{pid}/exe"))
+            exe: proc
+                .then(|| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
+                .flatten()
                 .map(|p| p.to_string_lossy().into_owned())
-                .ok()
                 .or(Some(self.filename).filter(|f| !f.is_empty())),
             cmdline: args.join(" "),
             user,
+            cgroup: place.cgroup,
+            unit: place.unit,
+            container: place.container,
+            pod_uid: place.pod_uid,
         }
     }
 }
@@ -223,6 +240,11 @@ fn c_str(bytes: &[u8]) -> String {
 
 fn base_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether `/proc/PID` is the process the kernel reported, by its name.
+fn same_process(pid: u32, comm: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end_matches('\n') == comm)
 }
 
 /// The parent from `/proc`, if the kernel side could not read it.
@@ -255,19 +277,19 @@ mod tests {
             (42, 7, 1000, "curl", "/usr/bin/curl")
         );
         assert_eq!(e.args, ["curl", "-s", "http://x/a b"]);
-        let HostEvent::ProcessStart { cmdline, name, .. } = e.into_event(None) else { panic!() };
+        let HostEvent::ProcessStart { cmdline, name, .. } = e.into_event(None, Placement::default()) else { panic!() };
         assert_eq!((cmdline.as_str(), name.as_str()), ("curl -s http://x/a b", "curl"));
 
         // Cut off at 4 KB, perhaps inside an argument.
         let e = Exec::parse(&exec(42, 7, "x", "/x", b"x\0aaaa", FLAG_TRUNCATED)).unwrap();
         assert_eq!(e.args, ["x", "aaaa"]);
-        let HostEvent::ProcessStart { cmdline, .. } = e.into_event(None) else { panic!() };
+        let HostEvent::ProcessStart { cmdline, .. } = e.into_event(None, Placement::default()) else { panic!() };
         assert_eq!(cmdline, "x aaaa ...");
 
         // No arguments; no name, so the file's.
         let e = Exec::parse(&exec(42, 7, "", "/opt/tool", b"", 0)).unwrap();
         assert!(e.args.is_empty());
-        let HostEvent::ProcessStart { cmdline, name, .. } = e.into_event(None) else { panic!() };
+        let HostEvent::ProcessStart { cmdline, name, .. } = e.into_event(None, Placement::default()) else { panic!() };
         assert_eq!((cmdline.as_str(), name.as_str()), ("", "tool"));
     }
 
@@ -295,8 +317,12 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             for ev in m.poll(Duration::from_millis(200)) {
-                let HostEvent::ProcessStart { pid: p, ppid, cmdline, exe, user, .. } = ev else { continue };
+                let HostEvent::ProcessStart { pid: p, ppid, cmdline, exe, user, cgroup, .. } = ev else { continue };
                 if p == pid {
+                    // The test's own group, found by the id the kernel sent.
+                    let own = Placement::of_proc(std::process::id()).and_then(|p| p.cgroup);
+                    assert!(own.is_some());
+                    assert_eq!(cgroup, own, "cgroup");
                     assert_eq!(cmdline, format!("/bin/sh -c exit 0 {marker}"));
                     assert_eq!(ppid, Some(std::process::id()));
                     assert!(exe.is_some_and(|e| e.ends_with("sh")), "exe");
