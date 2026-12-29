@@ -311,7 +311,7 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 }
 ```
 
-`process` is present on network alerts about a TCP connection made by a process on the sensor's own host, when the sensor could tell which one (Linux only). For a process in a container it has `container` (the 12-character ID) instead of `unit`. `translated: true` means the connection's address was translated on its way out, as for a container on a bridge network. That process was matched by the remote address and the time alone, so the match is likely but not certain.
+`process` is present on network alerts about a TCP connection made by a process on the sensor's own host, when the sensor could tell which one (Linux only), and on host alerts about a process. For a process in a container it has `container` (the 12-character ID) instead of `unit`, and in a Kubernetes pod `pod_uid` as well. Host rules can match these too (`unit`, `container`, `pod_uid` and `cgroup` of a process event). `translated: true` means the connection's address was translated on its way out, as for a container on a bridge network. That process was matched by the remote address and the time alone, so the match is likely but not certain.
 
 ## HTTP API
 

@@ -63,6 +63,17 @@ pub enum HostEvent {
         exe: Option<String>,
         cmdline: String,
         user: Option<String>,
+        /// Where it runs: its control group, and the systemd unit, container
+        /// and Kubernetes pod read from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cgroup: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit: Option<String>,
+        /// The container's id, shortened to 12 characters.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        container: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pod_uid: Option<String>,
     },
     FileChange {
         #[serde(with = "crate::util::rfc3339")]
@@ -120,13 +131,29 @@ impl HostEvent {
     /// * log: `source`, `line`
     pub fn field(&self, name: &str) -> Option<Cow<'_, str>> {
         match self {
-            HostEvent::ProcessStart { pid, ppid, name: pname, exe, cmdline, user, .. } => match name {
+            HostEvent::ProcessStart {
+                pid,
+                ppid,
+                name: pname,
+                exe,
+                cmdline,
+                user,
+                cgroup,
+                unit,
+                container,
+                pod_uid,
+                ..
+            } => match name {
                 "pid" => Some(Cow::Owned(pid.to_string())),
                 "ppid" => ppid.map(|p| Cow::Owned(p.to_string())),
                 "name" => Some(Cow::Borrowed(pname)),
                 "exe" => exe.as_deref().map(Cow::Borrowed),
                 "cmdline" => Some(Cow::Borrowed(cmdline)),
                 "user" => user.as_deref().map(Cow::Borrowed),
+                "cgroup" => cgroup.as_deref().map(Cow::Borrowed),
+                "unit" => unit.as_deref().map(Cow::Borrowed),
+                "container" => container.as_deref().map(Cow::Borrowed),
+                "pod_uid" => pod_uid.as_deref().map(Cow::Borrowed),
                 _ => None,
             },
             HostEvent::FileChange { path, change, category, old_hash, new_hash, details, .. } => match name {
@@ -157,10 +184,34 @@ impl HostEvent {
     /// Fields that exist for a given event kind (used to validate rules).
     pub fn field_names(kind: HostEventKind) -> &'static [&'static str] {
         match kind {
-            HostEventKind::Process => &["pid", "ppid", "name", "exe", "cmdline", "user"],
+            HostEventKind::Process => {
+                &["pid", "ppid", "name", "exe", "cmdline", "user", "cgroup", "unit", "container", "pod_uid"]
+            }
             HostEventKind::File => &["path", "change", "category", "old_hash", "new_hash", "details"],
             HostEventKind::Auth => &["service", "outcome", "user", "src_ip", "line"],
             HostEventKind::Log => &["source", "line"],
+        }
+    }
+}
+
+impl HostEvent {
+    /// The process a process event is about, for its alerts.
+    pub fn alert_process(&self) -> Option<crate::AlertProcess> {
+        match self {
+            HostEvent::ProcessStart { pid, name, exe, user, cgroup, unit, container, pod_uid, .. } => {
+                Some(crate::AlertProcess {
+                    pid: *pid,
+                    name: name.clone(),
+                    exe: exe.clone(),
+                    user: user.clone(),
+                    unit: unit.clone(),
+                    container: container.clone(),
+                    pod_uid: pod_uid.clone(),
+                    cgroup: cgroup.clone(),
+                    translated: false,
+                })
+            }
+            _ => None,
         }
     }
 }

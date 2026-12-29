@@ -64,6 +64,8 @@ impl ProcessMonitor {
             }
             let user = p.user_id().and_then(|uid| self.users.name(uid, &mut refreshed_users));
             let cmdline = p.cmd().iter().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            // Linux only: elsewhere there is no /proc.
+            let place = crate::cgroups::Placement::of_proc(pid.as_u32()).unwrap_or_default();
             events.push(HostEvent::ProcessStart {
                 ts,
                 pid: pid.as_u32(),
@@ -72,6 +74,10 @@ impl ProcessMonitor {
                 exe: p.exe().map(|e| e.to_string_lossy().into_owned()),
                 cmdline,
                 user,
+                cgroup: place.cgroup,
+                unit: place.unit,
+                container: place.container,
+                pod_uid: place.pod_uid,
             });
         }
         self.known = current;

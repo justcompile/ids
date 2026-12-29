@@ -125,14 +125,15 @@ pub struct Alert {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// For a network alert, the process on this host that made the
-    /// connection, when the sensor could tell.
+    /// connection, when the sensor could tell; for a host alert about a
+    /// process, that process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<AlertProcess>,
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub details: serde_json::Value,
 }
 
-/// The process behind a network alert.
+/// The process behind an alert.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AlertProcess {
     pub pid: u32,
@@ -149,7 +150,10 @@ pub struct AlertProcess {
     /// Its container's id, shortened to 12 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
-    /// Its control group, from which the unit and container are read.
+    /// Its Kubernetes pod's UID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+    /// Its control group, from which the unit, container and pod are read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<String>,
     /// The connection's address was translated (a container on a bridge
@@ -274,6 +278,9 @@ impl Alert {
             }
             if let Some(c) = &p.container {
                 s.push_str(&format!(" in container {c}"));
+                if let Some(pod) = &p.pod_uid {
+                    s.push_str(&format!(" of pod {pod}"));
+                }
             } else if let Some(u) = &p.unit {
                 s.push_str(&format!(" in {u}"));
             }
@@ -334,5 +341,7 @@ mod tests {
         a.process.as_mut().unwrap().exe = Some("sshd".into());
         a.process.as_mut().unwrap().container = Some("3f2a1b2c3d4e".into());
         assert!(a.summary().ends_with(" by sshd[42] as www-data in container 3f2a1b2c3d4e"), "{}", a.summary());
+        a.process.as_mut().unwrap().pod_uid = Some("6c0c5234-e10b-4a10-ba91-99917f8b1dc9".into());
+        assert!(a.summary().ends_with(" in container 3f2a1b2c3d4e of pod 6c0c5234-e10b-4a10-ba91-99917f8b1dc9"));
     }
 }
