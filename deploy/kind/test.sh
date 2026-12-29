@@ -3,8 +3,9 @@
 # from a pod's activity:
 #   - a network alert (a scanner's user agent), naming the process, the
 #     container and the pod that made the connection;
-#   - a host alert (a program run from /tmp), naming its container and pod,
-#     and the pod's namespace and name from the Kubernetes API.
+#   - a host alert (a program run from /tmp), naming its container and pod.
+# Both must name the pod as the Kubernetes API does (default/ids-probe): the
+# host container from the API, the network container by asking it.
 #
 # Usage: make image kind-test, or deploy/kind/test.sh. Environment:
 #   IMAGE      the image to load (default localhost/ids:dev)
@@ -124,9 +125,10 @@ def named(a):
     k = a["process"].get("k8s") or {}
     return k.get("namespace") == "default" and k.get("pod") == "ids-probe" and k.get("node") == node
 host_named = [a for a in host if named(a)]
+net_named = [a for a in net if named(a)]
 print("naming the probe container and pod: network alert", bool(net), "| host alert", bool(host),
-      "| host alert naming default/ids-probe", bool(host_named))
-ok = bool(net) and bool(host_named)
+      "| naming default/ids-probe: network alert", bool(net_named), "| host alert", bool(host_named))
+ok = bool(net_named) and bool(host_named)
 sys.exit(0 if ok else 1)
 '
 for _ in $(seq 30); do

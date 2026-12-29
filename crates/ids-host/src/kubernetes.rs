@@ -72,7 +72,7 @@ impl PodTable {
     }
 
     /// A watch event: `ADDED`, `MODIFIED` or `DELETED`.
-    fn apply(&mut self, kind: &str, object: &Value) {
+    pub(crate) fn apply(&mut self, kind: &str, object: &Value) {
         let Some((uid, mut pod)) = parse_pod(object) else { return };
         match kind {
             "ADDED" | "MODIFIED" => {
@@ -159,6 +159,30 @@ fn parse_pod(v: &Value) -> Option<(String, Pod)> {
         deleted: None,
     };
     Some((uid, pod))
+}
+
+/// Names pods in alerts for this process: from the API where it can ask
+/// (answering on `socket` too, for a process next to it that cannot), else
+/// by asking the process at `socket`. `None` if neither.
+pub fn namer(cfg: &KubernetesConfig) -> anyhow::Result<Option<Enricher>> {
+    if let Some(names) = PodNames::start(cfg)? {
+        #[cfg(unix)]
+        if let Some(path) = &cfg.socket {
+            crate::pod_socket::serve(names.table.clone(), path)?;
+        }
+        return Ok(Some(names.enricher()));
+    }
+    #[cfg(unix)]
+    if let (Some(path), false) = (&cfg.socket, cfg.enabled == Toggle::Off) {
+        let mut ask = crate::pod_socket::AskHost::new(path.clone());
+        return Ok(Some(Box::new(move |a: &mut Alert| {
+            let Some(p) = a.process.as_mut() else { return };
+            if let (Some(uid), None) = (p.pod_uid.as_deref(), &p.k8s) {
+                p.k8s = ask.lookup(uid, p.container.as_deref());
+            }
+        })));
+    }
+    Ok(None)
 }
 
 /// The pod table, kept up to date from the API on a thread of its own.
@@ -511,7 +535,7 @@ mod tests {
         // `auto` without the environment a pod has.
         if std::env::var_os("KUBERNETES_SERVICE_HOST").is_none() {
             assert!(PodNames::start(&KubernetesConfig::default()).unwrap().is_none());
-            let on = KubernetesConfig { enabled: Toggle::On, node: Some("n".into()) };
+            let on = KubernetesConfig { enabled: Toggle::On, node: Some("n".into()), socket: None };
             assert!(PodNames::start(&on).is_err());
         }
         assert_eq!(encode("spec.nodeName=a b/c"), "spec.nodeName%3Da%20b%2Fc");

@@ -516,8 +516,8 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Res
         }
         log(s);
     });
-    let pods = ids_host::kubernetes::PodNames::start(&cfg.kubernetes)?;
-    let enrich = pipeline::enrichers([tracking.enricher(), pods.as_ref().map(|p| p.enricher())]);
+    let pods = ids_host::kubernetes::namer(&cfg.kubernetes)?;
+    let enrich = pipeline::enrichers([tracking.enricher(), pods]);
     let eng = pipeline::spawn_engine(engine, sinks.dispatcher, Some(rx), None, updates, on_stats, enrich);
     wait_for_stop();
     let _ = cap.join();
@@ -550,8 +550,7 @@ fn cmd_agent(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Resu
         }
         log(s);
     });
-    let pods = ids_host::kubernetes::PodNames::start(&cfg.kubernetes)?;
-    let enrich = pods.as_ref().map(|p| p.enricher());
+    let enrich = ids_host::kubernetes::namer(&cfg.kubernetes)?;
     let eng = pipeline::spawn_engine(engine, sinks.dispatcher, None, Some(rx), updates, on_stats, enrich);
     wait_for_stop();
     agent.stop();
@@ -685,9 +684,8 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
         let st = state.clone();
         st.touch_sensor(&name, role, None, true);
         let on_stats: StatsFn = Box::new(move |s| st.touch_sensor(&name, role, Some(snapshot_json(s, &drops)), true));
-        let pods = ids_host::kubernetes::PodNames::start(&cfg.kubernetes)?;
-        let enrich =
-            pipeline::enrichers([tracking.as_ref().and_then(|t| t.enricher()), pods.as_ref().map(|p| p.enricher())]);
+        let pods = ids_host::kubernetes::namer(&cfg.kubernetes)?;
+        let enrich = pipeline::enrichers([tracking.as_ref().and_then(|t| t.enricher()), pods]);
         engine_handle =
             Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, updates, on_stats, enrich));
     } else {

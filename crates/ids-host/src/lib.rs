@@ -20,6 +20,8 @@ pub mod ebpf;
 pub mod fim;
 pub mod kubernetes;
 pub mod logs;
+#[cfg(unix)]
+mod pod_socket;
 pub mod process;
 
 pub use agent::HostAgent;
