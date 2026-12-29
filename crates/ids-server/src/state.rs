@@ -74,7 +74,8 @@ pub struct ServerState {
     alerts: RwLock<VecDeque<Arc<Alert>>>,
     max_alerts: usize,
     tx: broadcast::Sender<Arc<Alert>>,
-    sensors: RwLock<HashMap<String, SensorInfo>>,
+    /// By name and role: an agent and a sensor on one host share a name.
+    sensors: RwLock<HashMap<(String, String), SensorInfo>>,
     received: Mutex<u64>,
     pub token: Option<String>,
     started: Instant,
@@ -154,7 +155,17 @@ impl ServerState {
         *self.received.lock().unwrap() += 1;
         if !alert.sensor.is_empty() {
             let mut s = self.sensors.write().unwrap();
-            if let Some(info) = s.get_mut(&alert.sensor) {
+            // The sender of this kind of alert, or else any of that name
+            // (such as a `serve` that is both).
+            let role = match alert.source {
+                AlertSource::Network => "sensor",
+                AlertSource::Host => "agent",
+            };
+            let info = match s.contains_key(&(alert.sensor.clone(), role.to_string())) {
+                true => s.get_mut(&(alert.sensor.clone(), role.to_string())),
+                false => s.values_mut().find(|i| i.name == alert.sensor),
+            };
+            if let Some(info) = info {
                 info.alerts += 1;
             }
         }
@@ -164,13 +175,14 @@ impl ServerState {
     /// Registers or refreshes a sensor (heartbeat).
     pub fn touch_sensor(&self, name: &str, role: &str, stats: Option<serde_json::Value>, local: bool) {
         let mut s = self.sensors.write().unwrap();
-        if !s.contains_key(name) && s.len() >= MAX_SENSORS {
-            let oldest = s.values().filter(|i| !i.local).min_by_key(|i| i.last_seen).map(|i| i.name.clone());
+        let key = (name.to_string(), role.to_string());
+        if !s.contains_key(&key) && s.len() >= MAX_SENSORS {
+            let oldest = s.iter().filter(|(_, i)| !i.local).min_by_key(|(_, i)| i.last_seen).map(|(k, _)| k.clone());
             if let Some(oldest) = oldest {
                 s.remove(&oldest);
             }
         }
-        let info = s.entry(name.to_string()).or_insert_with(|| SensorInfo {
+        let info = s.entry(key).or_insert_with(|| SensorInfo {
             name: name.to_string(),
             role: role.to_string(),
             last_seen: Timestamp::now(),
@@ -179,7 +191,6 @@ impl ServerState {
             stats: None,
         });
         info.last_seen = Timestamp::now();
-        info.role = role.to_string();
         info.local = local;
         if stats.is_some() {
             info.stats = stats;
@@ -188,7 +199,7 @@ impl ServerState {
 
     pub fn sensors(&self) -> Vec<SensorInfo> {
         let mut v: Vec<_> = self.sensors.read().unwrap().values().cloned().collect();
-        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v.sort_by(|a, b| (&a.name, &a.role).cmp(&(&b.name, &b.role)));
         v
     }
 
@@ -412,6 +423,21 @@ mod tests {
         assert_eq!(s["sensors_online"], 1);
         assert_eq!(s["totals"]["packets"], 42);
         assert_eq!(st.sensors()[0].alerts, 4);
+    }
+
+    #[test]
+    fn an_agent_and_a_sensor_may_share_a_name() {
+        let st = ServerState::new(100, None);
+        st.touch_sensor("s1", "agent", None, false);
+        st.touch_sensor("s1", "sensor", Some(serde_json::json!({ "packets": 7 })), false);
+        st.touch_sensor("s1", "agent", None, false);
+        let mut host = alert(Severity::High, "1.2.3.4", "H");
+        host.source = AlertSource::Host;
+        st.record(host);
+        st.record(alert(Severity::High, "1.2.3.4", "N"));
+        st.record(alert(Severity::High, "1.2.3.4", "N"));
+        let got: Vec<_> = st.sensors().into_iter().map(|s| (s.role, s.alerts, s.stats.is_some())).collect();
+        assert_eq!(got, [("agent".to_string(), 1, false), ("sensor".to_string(), 2, true)]);
     }
 
     #[test]

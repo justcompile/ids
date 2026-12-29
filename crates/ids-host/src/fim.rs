@@ -6,7 +6,7 @@
 //! not defeated by `touch -r`). The first scan silently builds the baseline.
 
 use anyhow::Context;
-use ids_core::config::{expand_home, FimConfig};
+use ids_core::config::{expand_home, host_path, on_host, FimConfig};
 use ids_core::{FileChangeKind, HostEvent};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,8 @@ struct BaselineFile {
 
 pub struct FimScanner {
     cfg: FimConfig,
+    /// The host's file system, in a container (`[agent] root`).
+    root: Option<PathBuf>,
     baseline: BTreeMap<String, FileMeta>,
     initialized: bool,
 }
@@ -56,13 +58,16 @@ fn unix_meta(m: &Metadata) -> (u32, u32, u32, i64, i64) {
 }
 
 /// Every account's home directory when running as root on Linux, where the
-/// agent looks after the whole machine. Read for each scan, so new accounts
-/// are covered. (`/etc/passwd` does not list the people who use a Mac.)
-fn homes() -> Vec<PathBuf> {
+/// agent looks after the whole machine: the host's, under `root`. Read for
+/// each scan, so new accounts are covered. (`/etc/passwd` does not list the
+/// people who use a Mac.)
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn homes(root: Option<&Path>) -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     // SAFETY: geteuid has no preconditions and cannot fail.
     if unsafe { libc::geteuid() } == 0 {
-        return passwd_homes(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
+        let passwd = on_host(root, Path::new("/etc/passwd"));
+        return passwd_homes(&std::fs::read_to_string(passwd).unwrap_or_default());
     }
     Vec::new()
 }
@@ -98,7 +103,7 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
 
 impl FimScanner {
     pub fn new(cfg: FimConfig) -> anyhow::Result<Self> {
-        let mut s = FimScanner { cfg, baseline: BTreeMap::new(), initialized: false };
+        let mut s = FimScanner { cfg, root: None, baseline: BTreeMap::new(), initialized: false };
         if s.cfg.baseline.exists() {
             let text = std::fs::read_to_string(&s.cfg.baseline)
                 .with_context(|| format!("reading FIM baseline {}", s.cfg.baseline.display()))?;
@@ -111,6 +116,12 @@ impl FimScanner {
         Ok(s)
     }
 
+    /// Watches the host's files under `root` rather than this file system's.
+    pub fn with_root(mut self, root: Option<&Path>) -> Self {
+        self.root = root.map(Path::to_path_buf);
+        self
+    }
+
     pub fn tracked(&self) -> usize {
         self.baseline.len()
     }
@@ -120,8 +131,9 @@ impl FimScanner {
         self.cfg.exclude.iter().any(|e| !e.is_empty() && s.contains(e.as_str()))
     }
 
+    /// The host's names for the files to watch.
     fn targets(&self) -> Vec<(PathBuf, &'static str)> {
-        let homes = homes();
+        let homes = homes(self.root.as_deref());
         let expand = |paths: &[PathBuf], category| -> Vec<_> {
             paths.iter().flat_map(|p| expand_homes(p, &homes)).map(|p| (p, category)).collect()
         };
@@ -131,12 +143,14 @@ impl FimScanner {
     /// Walks all targets and returns the current state.
     fn snapshot(&self) -> BTreeMap<String, FileMeta> {
         let mut out = BTreeMap::new();
-        for (root, category) in self.targets() {
-            if std::fs::symlink_metadata(&root).is_err() {
+        let host = |p: &Path| host_path(self.root.as_deref(), p);
+        for (target, category) in self.targets() {
+            let target = on_host(self.root.as_deref(), &target);
+            if std::fs::symlink_metadata(&target).is_err() {
                 continue;
             }
-            let walker = walkdir::WalkDir::new(&root).follow_links(false).max_depth(self.cfg.max_depth);
-            for entry in walker.into_iter().filter_entry(|e| !self.excluded(e.path())) {
+            let walker = walkdir::WalkDir::new(&target).follow_links(false).max_depth(self.cfg.max_depth);
+            for entry in walker.into_iter().filter_entry(|e| !self.excluded(&host(e.path()))) {
                 let entry = match entry {
                     Ok(e) => e,
                     Err(e) => {
@@ -148,7 +162,7 @@ impl FimScanner {
                     continue;
                 }
                 let path = entry.path();
-                let key = path.to_string_lossy().into_owned();
+                let key = host(path).to_string_lossy().into_owned();
                 let Ok(md) = std::fs::symlink_metadata(path) else { continue };
                 let (mode, uid, gid, mtime, ctime) = unix_meta(&md);
                 let link_target = if md.file_type().is_symlink() {
@@ -380,6 +394,32 @@ mod tests {
         assert_eq!(keys, ["/home/al/.ssh", "/root/.ssh", "/sbin/.ssh"].map(PathBuf::from));
         assert_eq!(expand_homes(Path::new("/etc/hosts"), &homes), [PathBuf::from("/etc/hosts")]);
         assert_eq!(expand_homes(Path::new("~/.ssh"), &[]), [expand_home(Path::new("~/.ssh"))]);
+    }
+
+    #[test]
+    fn watches_the_host_under_its_root() {
+        let host = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(host.path().join("etc")).unwrap();
+        std::fs::write(host.path().join("etc/passwd"), "root:x:0:0::/root:/bin/sh\n").unwrap();
+        let mut s = FimScanner::new(FimConfig {
+            paths: vec!["/etc".into()],
+            persistence_paths: vec![],
+            baseline: host.path().join("baseline.json"),
+            ..FimConfig::default()
+        })
+        .unwrap()
+        .with_root(Some(host.path()));
+        assert!(s.scan().is_empty());
+        std::fs::write(host.path().join("etc/passwd"), "root:x:0:0::/root:/bin/sh\nevil:x:0:0::/:/bin/sh\n").unwrap();
+        let changed: Vec<_> = s
+            .scan()
+            .into_iter()
+            .map(|e| match e {
+                HostEvent::FileChange { path, .. } => path,
+                e => panic!("{e:?}"),
+            })
+            .collect();
+        assert_eq!(changed, ["/etc/passwd"]);
     }
 
     #[test]

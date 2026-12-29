@@ -7,7 +7,7 @@ use crate::logs::{
 };
 use crate::process::ProcessMonitor;
 use crossbeam_channel::{unbounded, Sender};
-use ids_core::config::{expand_home, AgentConfig, LogsConfig, ProcessConfig, Toggle, AUTH_LOG_FILES};
+use ids_core::config::{expand_home, on_host, AgentConfig, LogsConfig, ProcessConfig, Toggle, AUTH_LOG_FILES};
 use ids_core::HostEvent;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -104,7 +104,7 @@ impl HostAgent {
         }
 
         if cfg.fim.enabled {
-            let mut scanner = FimScanner::new(cfg.fim.clone())?;
+            let mut scanner = FimScanner::new(cfg.fim.clone())?.with_root(cfg.host_root());
             let (tx, stop) = (tx.clone(), stop.clone());
             let interval = Duration::from_secs(cfg.fim.interval_secs.max(1));
             handles.push(std::thread::Builder::new().name("ids-fim".into()).spawn(move || {
@@ -129,7 +129,8 @@ impl HostAgent {
         }
 
         let sources = if cfg.logs.enabled {
-            LogSources::choose(&cfg.logs, journal_available(), |p| p.exists())?
+            let root = cfg.host_root();
+            LogSources::choose(&cfg.logs, journal_available(root), |p| on_host(root, p).exists())?
         } else {
             LogSources::default()
         };
@@ -140,22 +141,26 @@ impl HostAgent {
             }
             let mut position = None;
             if sources.journal {
-                handles.push(spawn_journal_source(cfg.logs.journal_cursor.clone(), line_tx.clone(), stop.clone()));
+                let (cursor, root) = (cfg.logs.journal_cursor.clone(), cfg.host_root().map(Path::to_path_buf));
+                handles.push(spawn_journal_source(cursor, root, line_tx.clone(), stop.clone()));
                 position = Some(JournalPosition::new(cfg.logs.journal_cursor.clone()));
             }
-            let mut tails: Vec<FileTail> =
-                sources.files.iter().map(|p| FileTail::new(p, cfg.logs.from_start)).collect();
+            // Labelled with the host's names for the files.
+            let mut tails: Vec<(String, FileTail)> = sources
+                .files
+                .iter()
+                .map(|p| (p.display().to_string(), FileTail::new(&on_host(cfg.host_root(), p), cfg.logs.from_start)))
+                .collect();
             let (tx, stop) = (tx.clone(), stop.clone());
             drop(line_tx);
             handles.push(std::thread::Builder::new().name("ids-logs".into()).spawn(move || {
                 let (mut lines, mut parser) = (Vec::new(), LogParser::default());
                 'run: while !stop.load(Ordering::Relaxed) {
-                    for t in &mut tails {
+                    for (source, t) in &mut tails {
                         lines.clear();
                         t.poll(&mut lines);
-                        let source = t.path().display().to_string();
                         for l in &lines {
-                            for ev in parser.events(&source, l) {
+                            for ev in parser.events(source, l) {
                                 if tx.send(ev).is_err() {
                                     break 'run;
                                 }
@@ -317,6 +322,7 @@ mod tests {
         let watched = dir.path().join("watched");
         std::fs::create_dir(&watched).unwrap();
         let cfg = AgentConfig {
+            root: None,
             fim: FimConfig {
                 paths: vec![watched.clone()],
                 persistence_paths: vec![],

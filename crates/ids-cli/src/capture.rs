@@ -2,11 +2,14 @@
 //! one engine.
 //!
 //! Interfaces are named, or matched by a pattern (`br-*`), which also takes
-//! in interfaces created later, such as a container's. Every 10 s the list
-//! of interfaces is read again: new matches are captured, and a named
-//! interface that went away (docker0 while Docker restarts) is opened again
-//! when it is back. With more than one interface, copies of a packet seen
-//! on several are dropped ([`Duplicates`]).
+//! in interfaces created later, such as a container's. The list of
+//! interfaces is read again every 10 s, and on Linux as soon as the kernel
+//! reports an interface added or changed: a pod's interface is captured
+//! within a moment of appearing, usually before the pod's programs start. New
+//! matches are captured, and a named interface that went away (docker0
+//! while Docker restarts) is opened again when it is back. With more than
+//! one interface, copies of a packet seen on several are dropped
+//! ([`Duplicates`]).
 
 use crate::STOP;
 use crossbeam_channel::{Sender, TrySendError};
@@ -89,9 +92,16 @@ struct Capture {
 impl Manager {
     fn run(mut self) {
         let mut last_scan = Instant::now();
+        let links = LinkChanges::open();
         while !STOP.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(200));
-            if last_scan.elapsed() >= RESCAN {
+            let changed = match &links {
+                Some(l) => l.wait(Duration::from_millis(200)),
+                None => {
+                    std::thread::sleep(Duration::from_millis(200));
+                    false
+                }
+            };
+            if changed || last_scan.elapsed() >= RESCAN {
                 last_scan = Instant::now();
                 self.reap();
                 self.scan();
@@ -197,6 +207,77 @@ impl Manager {
         })?;
         self.running.insert(name.to_string(), Capture { done, handle });
         Ok(())
+    }
+}
+
+/// The kernel's reports of interfaces added, removed or changed (netlink,
+/// `RTMGRP_LINK`), which need no privileges. Where they cannot be had, the
+/// list is read every [`RESCAN`].
+#[cfg(target_os = "linux")]
+struct LinkChanges(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl LinkChanges {
+    fn open() -> Option<LinkChanges> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: plain system calls on a socket this owns; `addr` is a
+        // zeroed sockaddr_nl of the size passed.
+        unsafe {
+            let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE);
+            if fd < 0 {
+                tracing::debug!("netlink: {}", std::io::Error::last_os_error());
+                return None;
+            }
+            let fd = std::os::fd::OwnedFd::from_raw_fd(fd);
+            let mut addr: libc::sockaddr_nl = std::mem::zeroed();
+            addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+            addr.nl_groups = libc::RTMGRP_LINK as u32;
+            let len = std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t;
+            if libc::bind(std::os::fd::AsRawFd::as_raw_fd(&fd), (&raw const addr).cast(), len) < 0 {
+                tracing::debug!("netlink: {}", std::io::Error::last_os_error());
+                return None;
+            }
+            Some(LinkChanges(fd))
+        }
+    }
+
+    /// Waits up to `timeout` for reports, and reads them all: whether any
+    /// came. Their content does not matter: the list is read again.
+    fn wait(&self, timeout: Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        let fd = self.0.as_raw_fd();
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one pollfd, as passed; recv into a buffer of the size given.
+        unsafe {
+            if libc::poll(&mut pfd, 1, timeout.as_millis() as libc::c_int) <= 0 {
+                return false;
+            }
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT);
+                // Reports that overflowed the socket's buffer (ENOBUFS) are
+                // as good as reports.
+                let more = n > 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOBUFS));
+                if !more {
+                    break;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+struct LinkChanges;
+
+#[cfg(not(target_os = "linux"))]
+impl LinkChanges {
+    fn open() -> Option<LinkChanges> {
+        None
+    }
+
+    fn wait(&self, _timeout: Duration) -> bool {
+        false
     }
 }
 

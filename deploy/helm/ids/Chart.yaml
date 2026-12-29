@@ -1,0 +1,10 @@
+apiVersion: v2
+name: ids
+description: >-
+  ids on Kubernetes: an agent on every node (host monitoring and network
+  capture, in two containers) and a collector with the dashboard.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/justcompile/ids
+sources: [https://github.com/justcompile/ids]

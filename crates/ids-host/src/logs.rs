@@ -174,8 +174,12 @@ impl LogParser {
 /// Follows the systemd journal: auth and authpriv messages (what `auth.log`
 /// and `secure` hold), as JSON, after `cursor` or else from now on. `--all`
 /// keeps long messages, which would otherwise be `null`.
-pub fn journal_command(cursor: Option<&str>) -> Command {
+/// The journal is the host's under `root`, in a container.
+pub fn journal_command(cursor: Option<&str>, root: Option<&Path>) -> Command {
     let mut c = Command::new("journalctl");
+    if let Some(root) = root {
+        c.arg("--root").arg(root);
+    }
     c.args(["--follow", "--all", "--output=json"]);
     match cursor {
         Some(cursor) => c.arg(format!("--after-cursor={cursor}")),
@@ -237,9 +241,10 @@ impl JournalPosition {
 /// The `source` of log events read from the journal.
 pub const JOURNAL_SOURCE: &str = "journal";
 
-/// Whether this machine runs systemd with a working `journalctl`.
-pub fn journal_available() -> bool {
-    Path::new("/run/systemd/system").exists()
+/// Whether this machine (the host, under `root`) runs systemd, and
+/// `journalctl` works.
+pub fn journal_available(root: Option<&Path>) -> bool {
+    ids_core::config::on_host(root, Path::new("/run/systemd/system")).exists()
         && Command::new("journalctl")
             .arg("--version")
             .stdin(Stdio::null())
@@ -479,9 +484,11 @@ pub fn spawn_command_source(
 /// Follows the journal's logins, resuming after the position saved in
 /// `cursor_file`. A position journalctl exits on without anything being
 /// read past it (the journal was vacuumed, or the system reinstalled) is
-/// given up when it is started again, for reading from now on.
+/// given up when it is started again, for reading from now on. The journal is
+/// the host's under `root`, in a container.
 pub fn spawn_journal_source(
     cursor_file: PathBuf,
+    root: Option<PathBuf>,
     tx: Sender<(String, String)>,
     stop: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
@@ -504,7 +511,7 @@ pub fn spawn_journal_source(
                     saved
                 }
             };
-            journal_command(cursor.as_deref())
+            journal_command(cursor.as_deref(), root.as_deref())
         },
         tx,
         stop,
@@ -791,13 +798,15 @@ mod tests {
     #[test]
     fn journal_command_resumes_after_a_cursor() {
         let args = |c: Option<&str>| {
-            journal_command(c).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
+            journal_command(c, None).get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ")
         };
         assert_eq!(args(None), "--follow --all --output=json --lines=0 SYSLOG_FACILITY=4 SYSLOG_FACILITY=10");
         assert_eq!(
             args(Some("s=1;i=2")),
             "--follow --all --output=json --after-cursor=s=1;i=2 SYSLOG_FACILITY=4 SYSLOG_FACILITY=10"
         );
+        let host = journal_command(None, Some(Path::new("/host")));
+        assert_eq!(host.get_args().take(2).collect::<Vec<_>>(), ["--root", "/host"]);
     }
 
     fn journal_failures(lines: &[String]) -> Vec<String> {

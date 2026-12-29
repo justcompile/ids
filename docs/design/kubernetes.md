@@ -126,7 +126,7 @@ The packaging is:
 ## Seeing pod traffic
 
 The agent captures on pod interfaces, not only `eth0`. #42 already matches
-interface patterns, picks up new pods' interfaces within 10 s, and drops
+interface patterns, picks up new pods' interfaces as they appear, and drops
 copies of a packet seen on two interfaces.
 
 | CNI | Pod interfaces | Overlay between nodes | Notes |
@@ -299,6 +299,23 @@ The complications:
    on kind (kindnet), and then on kind with Calico, produces alerts from pod
    traffic, with pod identity on both ends, and CI runs that test. This
    shares work with the packaging item in TODO.md.
+
+   Done so far: the image (`make image`), the chart (`deploy/helm/ids`), and
+   `make kind-test` on kindnet, in CI. A pod's request raises a network
+   alert naming its process and container, and its program in `/tmp` a host
+   alert. Getting there needed:
+   - **Interfaces as they appear.** The sensor rescans when the kernel
+     reports a new interface (netlink), not every 10 s: a pod that acts
+     at once was otherwise missed on its own interface.
+   - **Connections to Services.** Seen after DNAT, going to a pod, a
+     connection is matched by its local address and port. The older guess
+     for SNAT had named the API server, which also talked to that pod.
+   - **The node's cgroups.** The eBPF programs send cgroup names cut to 63
+     bytes, too short for `cri-containerd-<id>.scope`. The chart mounts the
+     node's `/sys/fs/cgroup`, which gives the full path, pod UID included.
+     A cut-off name still gives the short container ID.
+
+   Left: kind with Calico.
 3. **Addresses to pods, Services, suppressions and baselines.**
    - The `src_k8s` and `dst_k8s` fields, matched by time.
    - Rules and suppressions on them.

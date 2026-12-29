@@ -1,0 +1,74 @@
+{{- if .Values.collector.enabled }}
+# The collector: receives the agents' alerts and serves the dashboard and API.
+# Its Service is only reachable in the cluster; the dashboard has no login
+# (`kubectl port-forward svc/{{ include "ids.fullname" . }}-collector 8080`).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "ids.fullname" . }}-collector
+  labels:
+    {{- include "ids.labels" . | nindent 4 }}
+    app.kubernetes.io/component: collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "ids.selector" (dict "root" . "component" "collector") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ids.selector" (dict "root" . "component" "collector") | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.config | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: collector
+          image: {{ include "ids.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["--config", "/etc/ids/ids.toml", "serve", "--listen", "0.0.0.0:{{ .Values.collector.port }}", "--quiet"]
+          env:
+            - name: IDS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ include "ids.fullname" . }}-token, key: token }
+          ports:
+            - { name: http, containerPort: {{ .Values.collector.port }} }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            {{- toYaml .Values.collector.resources | nindent 12 }}
+          workingDir: /var/lib/ids
+          volumeMounts:
+            - { name: config, mountPath: /etc/ids, readOnly: true }
+            - { name: state, mountPath: /var/lib/ids }
+      volumes:
+        - name: config
+          configMap: { name: {{ include "ids.fullname" . }} }
+        - name: state
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ids.fullname" . }}-collector
+  labels:
+    {{- include "ids.labels" . | nindent 4 }}
+    app.kubernetes.io/component: collector
+spec:
+  selector:
+    {{- include "ids.selector" (dict "root" . "component" "collector") | nindent 4 }}
+  ports:
+    - { name: http, port: {{ .Values.collector.port }}, targetPort: http }
+{{- end }}

@@ -129,3 +129,16 @@ jobs:
       # offline detection, live capture and a clean stop.
       - run: make linux CONTAINER=docker
       - run: make linux-test CONTAINER=docker
+
+  kind:
+    name: Kubernetes (kind)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # The runner image has kind, kubectl and helm.
+      - run: kind version && kubectl version --client && helm version --short
+      # The image from the Linux release build, deployed with the Helm chart to
+      # a one-node cluster; a pod's activity must raise a network alert that
+      # names its container, and a host alert.
+      - run: make image CONTAINER=docker
+      - run: make kind-test CONTAINER=docker

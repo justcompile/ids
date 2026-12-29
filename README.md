@@ -67,7 +67,7 @@ sudo ids sensor -i eth0 --bpf "not port 22"   # with a capture filter
 sudo ids sensor -i eth0,docker0,'br-*'        # several interfaces
 ```
 
-On a container host, traffic between containers stays on their bridge (`docker0`, `br-…`, `podman0`, `cni0`) and never reaches `eth0`, so capture there too. `-i` takes several names, separated by commas or repeated, as does `interface = [...]` in `[sensor]`. A name with `*` or `?` is a pattern, and also matches interfaces created later. The sensor looks for new ones every 10 s, and opens a named interface again if it goes away and comes back (`docker0` while Docker restarts). Patterns skip the loopback and pseudo-interfaces such as `any`; name those to capture them.
+On a container host, traffic between containers stays on their bridge (`docker0`, `br-…`, `podman0`, `cni0`) and never reaches `eth0`, so capture there too. `-i` takes several names, separated by commas or repeated, as does `interface = [...]` in `[sensor]`. A name with `*` or `?` is a pattern, and also matches interfaces created later. The sensor looks for new ones as soon as the kernel reports an interface added (on Linux; also every 10 s), so a pod's interface is usually captured before its programs start. It opens a named interface again if it goes away and comes back (`docker0` while Docker restarts). Patterns skip the loopback and pseudo-interfaces such as `any`; name those to capture them.
 
 A packet seen on several interfaces, such as a container's veth and its bridge, is analysed once: copies seen on another interface within 50 ms are left out. `[sensor.filters]` sets a capture filter for some interfaces in place of `bpf`, by name or pattern:
 
@@ -143,6 +143,24 @@ The script installs the binary in `/usr/local/bin` (a second argument changes th
 - **Where things are kept:** each unit keeps its alerts, baselines and downloaded threat lists in its own `/var/lib/ids/<unit>/` (`sensor-eth0`, `sensor`, `agent`, `server`), readable by its user only. Alerts are also in the journal: `journalctl -u ids-agent`.
 - **Hardening:** `ProtectSystem=strict`, a system-call filter, no new privileges. `systemd-analyze security` rates each unit "OK" (1.5 to 2.6), and they run under SELinux on Rocky 9 without denials.
 - **Changes:** `systemctl reload` applies rule and suppression changes; other config changes need `systemctl restart`.
+
+### On Kubernetes
+
+```sh
+make image                                     # localhost/ids:dev, from target/linux/ids
+kind load docker-image localhost/ids:dev       # or push it to your registry
+helm install ids deploy/helm/ids --namespace ids --create-namespace
+kubectl -n ids port-forward svc/ids-collector 8080   # the dashboard
+```
+
+The chart in `deploy/helm/ids` runs ids alongside any CNI. It runs a collector (a Deployment with the dashboard, reachable only in the cluster), and an agent DaemonSet on every node. Each agent pod has two containers with the systemd units' privileges:
+
+| Container | Does | Can |
+|---|---|---|
+| `host` | programs started in any pod or on the node (eBPF), the node's files and logins | `DAC_READ_SEARCH`, `SYS_PTRACE`, `BPF`, `PERFMON`; the node's file system read-only at `/host` (`[agent] root`) |
+| `network` | captures the node's pod interfaces, and names the process and container behind each connection | `NET_RAW`, `BPF`, `PERFMON`; neither the node's files nor any credentials |
+
+Both use the node's process and network namespaces, so the namespace must allow privileged pods (`pod-security.kubernetes.io/enforce: privileged`). Set `agent.network.interfaces` for the CNI: `veth*` (kindnet, the default), `cali*` (Calico), `lxc*` (Cilium) or `cni0` (Flannel). `make image kind-test` checks the whole thing on a kind cluster, and CI runs it. Alerts do not yet name pods and namespaces, only container IDs; that is next, in [docs/design/kubernetes.md](docs/design/kubernetes.md).
 
 Whichever way ids runs, it creates its alert log and baselines readable by their owner only, because alerts quote log lines and the file-integrity baseline lists the system's sensitive files. An existing file keeps its permissions, for example if a log shipper was given access.
 

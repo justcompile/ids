@@ -463,6 +463,12 @@ impl Default for AnomalyConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
+    /// Where the host's file system is mounted, when the agent runs in a
+    /// container (`/host` in Kubernetes). The files in `[agent.fim]` and
+    /// `[agent.logs]`, the accounts' home directories and the journal are
+    /// read under it, and named in alerts as the host names them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<PathBuf>,
     pub fim: FimConfig,
     pub logs: LogsConfig,
     pub process: ProcessConfig,
@@ -662,6 +668,30 @@ impl Default for ProcessConfig {
 }
 
 /// Expands a leading `~/` to the user's home directory.
+impl AgentConfig {
+    /// `root`, unless it is the file system's own.
+    pub fn host_root(&self) -> Option<&Path> {
+        self.root.as_deref().filter(|r| !r.as_os_str().is_empty() && *r != Path::new("/"))
+    }
+}
+
+/// Where `path`, as the host names it, is under `root` (`/etc/shadow` is at
+/// `/host/etc/shadow`).
+pub fn on_host(root: Option<&Path>, path: &Path) -> PathBuf {
+    match root {
+        Some(root) => root.join(path.strip_prefix("/").unwrap_or(path)),
+        None => path.to_path_buf(),
+    }
+}
+
+/// The host's name for `path`, found under `root`: the reverse of [`on_host`].
+pub fn host_path(root: Option<&Path>, path: &Path) -> PathBuf {
+    match root.and_then(|root| path.strip_prefix(root).ok()) {
+        Some(rest) => Path::new("/").join(rest),
+        None => path.to_path_buf(),
+    }
+}
+
 pub fn expand_home(p: &Path) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~") {
         if let Some(home) = std::env::var_os("HOME") {
@@ -741,5 +771,23 @@ mod tests {
         std::env::set_var("HOME", "/home/test");
         assert_eq!(expand_home(Path::new("~/.ssh")), PathBuf::from("/home/test/.ssh"));
         assert_eq!(expand_home(Path::new("/etc")), PathBuf::from("/etc"));
+    }
+
+    #[test]
+    fn paths_under_the_host_root() {
+        let cfg: Config = toml::from_str("[agent]\nroot = \"/host\"").unwrap();
+        let root = cfg.agent.host_root();
+        assert_eq!(root, Some(Path::new("/host")));
+        assert_eq!(on_host(root, Path::new("/etc/shadow")), PathBuf::from("/host/etc/shadow"));
+        assert_eq!(host_path(root, Path::new("/host/etc/shadow")), PathBuf::from("/etc/shadow"));
+        assert_eq!(host_path(root, Path::new("/host")), PathBuf::from("/"));
+        assert_eq!(host_path(root, Path::new("/hostname")), PathBuf::from("/hostname"));
+        for r in ["", "/"] {
+            let cfg: Config = toml::from_str(&format!("[agent]\nroot = \"{r}\"")).unwrap();
+            assert_eq!(cfg.agent.host_root(), None);
+        }
+        assert_eq!(on_host(None, Path::new("/etc/shadow")), PathBuf::from("/etc/shadow"));
+        // `ids config` prints it before the tables.
+        assert!(toml::to_string(&cfg).is_ok());
     }
 }
