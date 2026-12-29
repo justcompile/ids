@@ -207,6 +207,7 @@ impl HostEvent {
                     unit: unit.clone(),
                     container: container.clone(),
                     pod_uid: pod_uid.clone(),
+                    k8s: None,
                     cgroup: cgroup.clone(),
                     translated: false,
                 })

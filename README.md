@@ -157,10 +157,12 @@ The chart in `deploy/helm/ids` runs ids alongside any CNI. It runs a collector (
 
 | Container | Does | Can |
 |---|---|---|
-| `host` | programs started in any pod or on the node (eBPF), the node's files and logins | `DAC_READ_SEARCH`, `SYS_PTRACE`, `BPF`, `PERFMON`; the node's file system read-only at `/host` (`[agent] root`) |
+| `host` | programs started in any pod or on the node (eBPF), the node's files and logins; names pods from the API | `DAC_READ_SEARCH`, `SYS_PTRACE`, `BPF`, `PERFMON`; the node's file system read-only at `/host` (`[agent] root`); `get`, `list` and `watch` on pods |
 | `network` | captures the node's pod interfaces, and names the process and container behind each connection | `NET_RAW`, `BPF`, `PERFMON`; neither the node's files nor any credentials |
 
-Both use the node's process and network namespaces, so the namespace must allow privileged pods (`pod-security.kubernetes.io/enforce: privileged`). Set `agent.network.interfaces` for the CNI: `veth*` (kindnet, the default), `cali*` (Calico), `lxc*` (Cilium) or `cni0` (Flannel). `make image kind-test` checks the whole thing on a kind cluster, and CI runs it. Alerts do not yet name pods and namespaces, only container IDs; that is next, in [docs/design/kubernetes.md](docs/design/kubernetes.md).
+Both use the node's process and network namespaces, so the namespace must allow privileged pods (`pod-security.kubernetes.io/enforce: privileged`). Set `agent.network.interfaces` for the CNI: `veth*` (kindnet, the default), `cali*` (Calico), `lxc*` (Cilium) or `cni0` (Flannel). `make image kind-test` checks the whole thing on a kind cluster, and CI runs it.
+
+Host alerts about a process in a pod name it: `HOST-2003 … by probe[4242] (exe /tmp/probe) as root in pod shop/checkout-7d9c5-x2f4q (container app)`, with its workload (`Deployment/checkout`) in the JSON. Only the `host` container has an API token (`agent.podNames`, on by default), so network alerts name the container and pod UID but not yet the pod; that is next, in [docs/design/kubernetes.md](docs/design/kubernetes.md).
 
 Whichever way ids runs, it creates its alert log and baselines readable by their owner only, because alerts quote log lines and the file-integrity baseline lists the system's sensitive files. An existing file keeps its permissions, for example if a log shipper was given access.
 
@@ -311,7 +313,7 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 }
 ```
 
-`process` is present on network alerts about a TCP connection made by a process on the sensor's own host, when the sensor could tell which one (Linux only), and on host alerts about a process. For a process in a container it has `container` (the 12-character ID) instead of `unit`, and in a Kubernetes pod `pod_uid` as well. Host rules can match these too (`unit`, `container`, `pod_uid` and `cgroup` of a process event). `translated: true` means the connection's address was translated on its way out, as for a container on a bridge network. That process was matched by the remote address and the time alone, so the match is likely but not certain.
+`process` is present on network alerts about a TCP connection made by a process on the sensor's own host, when the sensor could tell which one (Linux only), and on host alerts about a process. For a process in a container it has `container` (the 12-character ID) instead of `unit`, and in a Kubernetes pod `pod_uid` as well, with `k8s` (`namespace`, `pod`, `container`, `workload`, `node`) where ids can ask the API (`[kubernetes]`). Host rules can match these too (`unit`, `container`, `pod_uid` and `cgroup` of a process event). `translated: true` means the connection's address was translated on its way out, as for a container on a bridge network. That process was matched by the remote address and the time alone, so the match is likely but not certain.
 
 ## HTTP API
 

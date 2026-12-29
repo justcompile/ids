@@ -298,9 +298,10 @@ The complications:
    Done so far: process starts and connections carry their cgroup, unit,
    container and pod UID (the exec eBPF program now sends the cgroup id),
    and host alerts about a process have the same `process` object as
-   network alerts. Host rules can match on `container` and `pod_uid`. Left:
-   names from the API (the `host` container's watch on this node's pods),
-   and the `network` container asking `host` for them.
+   network alerts. Host rules can match on `container` and `pod_uid`. The
+   `host` container watches its node's pods (`[kubernetes]`, a list then a
+   watch, with `get`, `list` and `watch` on pods only), and host alerts carry
+   `process.k8s`. Left: the `network` container asking `host` for names.
 2. **Image, DaemonSet, chart, on kind.** Kind runs on a developer's
    machine and in CI, so it is the first target. Done when `helm install`
    on kind (kindnet), and then on kind with Calico, produces alerts from pod

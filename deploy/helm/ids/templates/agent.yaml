@@ -27,8 +27,13 @@ spec:
       hostPID: true
       # Resolves the collector's Service from the node's network.
       dnsPolicy: ClusterFirstWithHostNet
-      # Neither container talks to the Kubernetes API (yet).
+      # Only the host container gets a token (below), to name pods: the
+      # network container, which parses what arrives from the network, has
+      # none.
       automountServiceAccountToken: false
+      {{- if and .Values.agent.host.enabled .Values.agent.podNames }}
+      serviceAccountName: {{ include "ids.fullname" . }}-agent
+      {{- end }}
       {{- with .Values.agent.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -50,6 +55,9 @@ spec:
             - name: IDS_TOKEN
               valueFrom:
                 secretKeyRef: { name: {{ include "ids.fullname" . }}-token, key: token }
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef: { fieldPath: spec.nodeName }
           securityContext:
             # Root, with only: reading any file and any process's executable
             # (DAC_READ_SEARCH, SYS_PTRACE), and the eBPF program that reports
@@ -75,6 +83,9 @@ spec:
             # is in.
             - { name: cgroup, mountPath: /sys/fs/cgroup, readOnly: true }
             - { name: tmp, mountPath: /tmp }
+            {{- if .Values.agent.podNames }}
+            - { name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
+            {{- end }}
         {{- end }}
         {{- if .Values.agent.network.enabled }}
         - name: network
@@ -126,4 +137,16 @@ spec:
           hostPath: { path: /sys/fs/cgroup, type: Directory }
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.agent.host.enabled .Values.agent.podNames }}
+        # What automounting would give, for the host container alone.
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken: { path: token, expirationSeconds: 3607 }
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{ key: ca.crt, path: ca.crt }]
+              - downwardAPI:
+                  items: [{ path: namespace, fieldRef: { fieldPath: metadata.namespace } }]
+        {{- end }}
 {{- end }}

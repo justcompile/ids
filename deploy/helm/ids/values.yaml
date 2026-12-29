@@ -23,6 +23,9 @@ agent:
   # Where each container keeps its state on the node (baselines, the
   # journal position, alerts.jsonl), in host/ and network/.
   stateDir: /var/lib/ids
+  # Name the pods in alerts (namespace, pod, workload, container): the host
+  # container watches its node's pods, with get, list and watch on pods.
+  podNames: true
   # Every node, the control plane included.
   tolerations:
     - operator: Exists
