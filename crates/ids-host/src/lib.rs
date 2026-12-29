@@ -18,6 +18,7 @@ pub mod connections;
 #[cfg(target_os = "linux")]
 pub mod ebpf;
 pub mod fim;
+pub mod kubernetes;
 pub mod logs;
 pub mod process;
 

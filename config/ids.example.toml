@@ -176,6 +176,17 @@ alert_every_secs = 3600       # one alert per host and indicator per hour
 # ip = ["192.168.1.50"]
 # reason = "vulnerability scanner"
 
+# ----------------------------------------------------------------- kubernetes
+
+[kubernetes]
+# Name the pods processes run in (namespace, pod, workload, container), from
+# the Kubernetes API: "auto" when running in a pod with a service account
+# token, as the chart's agent does; true fails without one. Needs get, list
+# and watch on pods.
+enabled = "auto"
+# This node's name; default $NODE_NAME.
+# node = "worker-3"
+
 # ---------------------------------------------------------------------- agent
 # Path defaults depend on the OS (macOS vs Linux); these are the Linux ones.
 

@@ -190,6 +190,7 @@ impl ConnTable {
                     unit,
                     container,
                     pod_uid,
+                    k8s: None,
                     cgroup,
                     translated: false,
                 };

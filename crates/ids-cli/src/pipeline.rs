@@ -159,3 +159,17 @@ pub fn spawn_engine(
         })
         .expect("spawn engine thread")
 }
+
+/// One enricher doing the work of all of `these` there are, in order.
+pub fn enrichers<const N: usize>(these: [Option<Enricher>; N]) -> Option<Enricher> {
+    let mut all: Vec<Enricher> = these.into_iter().flatten().collect();
+    match all.len() {
+        0 => None,
+        1 => all.pop(),
+        _ => Some(Box::new(move |a: &mut ids_core::Alert| {
+            for e in &mut all {
+                e(a);
+            }
+        })),
+    }
+}

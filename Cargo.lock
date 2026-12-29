@@ -1043,6 +1043,7 @@ dependencies = [
  "sysinfo",
  "tempfile",
  "tracing",
+ "ureq",
  "walkdir 3.1.1",
 ]
 

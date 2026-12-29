@@ -1,0 +1,37 @@
+{{- if and .Values.agent.host.enabled .Values.agent.podNames }}
+# The agent's host container reads the pods on its node, to name them in
+# alerts: get, list and watch on pods, and nothing else.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "ids.fullname" . }}-agent
+  labels:
+    {{- include "ids.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "ids.fullname" . }}-agent
+  labels:
+    {{- include "ids.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "ids.fullname" . }}-agent
+  labels:
+    {{- include "ids.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "ids.fullname" . }}-agent
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "ids.fullname" . }}-agent
+    namespace: {{ .Release.Namespace }}
+{{- end }}

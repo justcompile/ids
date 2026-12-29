@@ -133,6 +133,21 @@ pub struct Alert {
     pub details: serde_json::Value,
 }
 
+/// A pod, as the Kubernetes API names it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct K8sPod {
+    pub namespace: String,
+    pub pod: String,
+    /// The container's name in the pod, once the API reports its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// What runs the pod: `Deployment/checkout`, `DaemonSet/ids-agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
 /// The process behind an alert.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct AlertProcess {
@@ -153,6 +168,9 @@ pub struct AlertProcess {
     /// Its Kubernetes pod's UID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_uid: Option<String>,
+    /// Its pod's names, from the Kubernetes API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k8s: Option<K8sPod>,
     /// Its control group, from which the unit, container and pod are read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroup: Option<String>,
@@ -276,7 +294,12 @@ impl Alert {
             if let Some(user) = &p.user {
                 s.push_str(&format!(" as {user}"));
             }
-            if let Some(c) = &p.container {
+            if let Some(k) = &p.k8s {
+                s.push_str(&format!(" in pod {}/{}", k.namespace, k.pod));
+                if let Some(c) = k.container.as_deref().or(p.container.as_deref()) {
+                    s.push_str(&format!(" (container {c})"));
+                }
+            } else if let Some(c) = &p.container {
                 s.push_str(&format!(" in container {c}"));
                 if let Some(pod) = &p.pod_uid {
                     s.push_str(&format!(" of pod {pod}"));
@@ -343,5 +366,10 @@ mod tests {
         assert!(a.summary().ends_with(" by sshd[42] as www-data in container 3f2a1b2c3d4e"), "{}", a.summary());
         a.process.as_mut().unwrap().pod_uid = Some("6c0c5234-e10b-4a10-ba91-99917f8b1dc9".into());
         assert!(a.summary().ends_with(" in container 3f2a1b2c3d4e of pod 6c0c5234-e10b-4a10-ba91-99917f8b1dc9"));
+        a.process.as_mut().unwrap().k8s =
+            Some(K8sPod { namespace: "shop".into(), pod: "checkout-7d9c-x2f4q".into(), ..Default::default() });
+        assert!(a.summary().ends_with(" in pod shop/checkout-7d9c-x2f4q (container 3f2a1b2c3d4e)"), "{}", a.summary());
+        a.process.as_mut().unwrap().k8s.as_mut().unwrap().container = Some("app".into());
+        assert!(a.summary().ends_with(" in pod shop/checkout-7d9c-x2f4q (container app)"));
     }
 }

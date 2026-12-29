@@ -17,6 +17,7 @@ pub struct Config {
     pub sensor: SensorConfig,
     pub detect: DetectConfig,
     pub agent: AgentConfig,
+    pub kubernetes: KubernetesConfig,
 }
 
 impl Config {
@@ -455,6 +456,30 @@ impl Default for AnomalyConfig {
             learn_only: false,
             cooldown_secs: 900,
         }
+    }
+}
+
+// ---------------------------------------------------------------- kubernetes
+
+/// Names for the pods on this node, from the Kubernetes API.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct KubernetesConfig {
+    /// `"auto"`: when running in a pod with a service account token and the
+    /// node's name. `true` fails without them; `false` never asks.
+    pub enabled: Toggle,
+    /// This node's name; default `$NODE_NAME` (the chart sets it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
+impl KubernetesConfig {
+    /// The node's name, configured or from `$NODE_NAME`.
+    pub fn node_name(&self) -> Option<String> {
+        self.node
+            .clone()
+            .filter(|n| !n.is_empty())
+            .or_else(|| std::env::var("NODE_NAME").ok().filter(|n| !n.is_empty()))
     }
 }
 
