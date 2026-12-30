@@ -7,3 +7,14 @@ metadata:
 data:
   ids.toml: |
     {{- .Values.config | nindent 4 }}
+    {{- range .Values.suppress }}
+
+    [[detect.suppress]]
+    {{- range $key, $value := . }}
+    {{- if kindIs "map" $value }}
+    {{ $key }} = { {{ range $i, $name := keys $value | sortAlpha }}{{ if $i }}, {{ end }}{{ $name }} = {{ get $value $name | toJson }}{{ end }} }
+    {{- else }}
+    {{ $key }} = {{ toJson $value }}
+    {{- end }}
+    {{- end }}
+    {{- end }}

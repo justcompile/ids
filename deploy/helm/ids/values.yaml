@@ -60,6 +60,14 @@ agent:
       requests: { cpu: 50m, memory: 128Mi }
       limits: { memory: 1Gi }
 
+# Suppressions, added to the config as [[detect.suppress]] entries. The
+# agents and the collector all apply them: the collector to what agents send
+# it, once it has named the pods on other nodes. For example:
+#   - rules: ["NET-2*"]
+#     k8s: { namespace: ["kube-system"] }
+#     reason: the cluster's own DNS and metrics traffic
+suppress: []
+
 # The agents' ids.toml (config/ids.example.toml lists every key). The rules
 # are the image's; [forward] is set by the chart.
 config: |

@@ -416,6 +416,30 @@ fn suppressions_silence_only_what_they_name() {
 }
 
 #[test]
+fn suppressions_on_names_apply_once_alerts_are_named() {
+    let cfg = toml::from_str::<ids_core::Config>(
+        r#"
+        [[detect.suppress]]
+        k8s = { namespace = ["kube-system"] }
+        "#,
+    )
+    .unwrap()
+    .detect;
+    let mut engine = Engine::new(&cfg, load_rules(&[shipped_rules()], &cfg.vars).unwrap()).unwrap();
+    let mut a = Alert::new(
+        ids_core::AlertSource::Network,
+        ids_core::DetectionKind::Signature,
+        ids_core::Severity::Low,
+        "NET-2001",
+        "t",
+    );
+    assert!(!engine.suppressed_once_named(&a), "not named");
+    a.src_k8s = Some(ids_core::K8sEndpoint { namespace: "kube-system".into(), ..Default::default() });
+    assert!(engine.suppressed_once_named(&a));
+    assert_eq!(engine.snapshot().suppressed, 1);
+}
+
+#[test]
 fn a_sweep_at_the_end_of_a_capture_is_reported() {
     let run = |toml: &str| {
         let cfg = toml::from_str::<ids_core::Config>(toml).unwrap().detect;

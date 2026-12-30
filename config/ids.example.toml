@@ -164,8 +164,12 @@ alert_every_secs = 3600       # one alert per host and indicator per hour
 
 # Suppressions: known-noisy sources to silence without disabling the rule for
 # everyone. All conditions of an entry must hold: `rules` (ids, or prefixes
-# ending in *), `src`, `dst`, or `ip` for either side. Applied by the process
-# that raises the alert, and reloaded together with the rules (SIGHUP).
+# ending in *), `src`, `dst`, or `ip` for either side, and in Kubernetes
+# `src_k8s`, `dst_k8s`, `process_k8s`, or `k8s` for any of those (each with
+# `namespace`, `pod`, `workload`, `service`, `container`, as names or
+# prefixes ending in *). Applied by the process that raises the alert, and by
+# a collector to what is sent to it; reloaded together with the rules
+# (SIGHUP).
 # [[detect.suppress]]
 # rules = ["BHV-BEACON"]
 # src = ["192.168.1.20"]
@@ -175,6 +179,11 @@ alert_every_secs = 3600       # one alert per host and indicator per hour
 # rules = ["BHV-*", "NET-100*"]
 # ip = ["192.168.1.50"]
 # reason = "vulnerability scanner"
+#
+# [[detect.suppress]]
+# rules = ["NET-2*"]
+# k8s = { namespace = ["kube-system"] }
+# reason = "the cluster's own DNS and metrics traffic"
 
 # ----------------------------------------------------------------- kubernetes
 
