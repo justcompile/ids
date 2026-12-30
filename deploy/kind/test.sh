@@ -11,7 +11,8 @@
 # runs on the other one: the alert its node's sensor raises, about a pod it
 # cannot know, must be named by the collector. A second probe runs first in a
 # namespace suppressed by name: none of its alerts may reach the collector,
-# which must itself drop the one from the other node.
+# which must itself drop the one from the other node. Last, a sensor must
+# profile pods by workload.
 #
 # Usage: make image kind-test, or deploy/kind/test.sh. Environment:
 #   IMAGE      the image to load (default localhost/ids:dev)
@@ -217,8 +218,20 @@ for _ in $(seq 30); do
         suppressed=$(api /api/stats | py 'import json,sys; print(json.load(sys.stdin)["suppressed"])')
         echo "suppressed by the collector: $suppressed"
         [ "$suppressed" -ge 1 ]
-        log "ok"
-        exit 0
+        # Pods' traffic is profiled by workload, once a minute: by a network
+        # container, which names the pods by asking the host container.
+        log "waiting for a baseline by workload"
+        for _ in $(seq 90); do
+            workloads=$(api /api/stats | py 'import json,sys; print(max([(s.get("stats") or {}).get("anomaly_workloads", 0) for s in json.load(sys.stdin)["sensors"]] + [0]))')
+            if [ "$workloads" -ge 1 ]; then
+                echo "workloads with a baseline: $workloads"
+                log "ok"
+                exit 0
+            fi
+            sleep 2
+        done
+        echo "no sensor has a baseline by workload"
+        exit 1
     fi
     sleep 2
 done

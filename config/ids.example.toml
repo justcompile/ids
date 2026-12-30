@@ -123,6 +123,7 @@ cooldown_secs = 600
 enabled = true
 
 # Per-host EWMA baselines of outbound bytes, packets, connections and fan-out.
+# In Kubernetes, with pods named ([kubernetes]), per workload for pods.
 [detect.anomaly]
 enabled = true
 bucket_secs = 60

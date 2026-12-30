@@ -496,7 +496,7 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Res
     install_stop(None)?;
     let rules = pipeline::rules(cfg, explicit_rules)?;
     let (reloader, updates) = origin.reloader(&rules);
-    let engine = Engine::new(&cfg.detect, rules)?;
+    let mut engine = Engine::new(&cfg.detect, rules)?;
     reload::on_sighup(reloader, || STOP.store(true, Ordering::SeqCst))?;
     if let Some(feed) = engine.intel_feed() {
         ids_detect::intel::spawn_refresher(cfg.detect.intel.clone(), feed);
@@ -516,7 +516,10 @@ fn cmd_sensor(cfg: &Config, explicit_rules: bool, origin: Origin) -> anyhow::Res
         }
         log(s);
     });
-    let pods = ids_host::kubernetes::namer(&cfg.kubernetes)?;
+    let (pods, addrs) = ids_host::kubernetes::namers(&cfg.kubernetes)?.unzip();
+    if let Some(addrs) = addrs {
+        engine.name_pods(addrs);
+    }
     let enrich = pipeline::enrichers([tracking.enricher(), pods]);
     let eng = pipeline::spawn_engine(engine, sinks.dispatcher, Some(rx), None, updates, on_stats, enrich);
     wait_for_stop();
@@ -659,7 +662,7 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
         let (reloader, reloaded) = origin.reloader(&rules);
         let (to_engine, updates) = bounded(1);
         share_updates(reloaded, ingest_suppress, Some(to_engine))?;
-        let engine = Engine::new(&cfg.detect, rules)?;
+        let mut engine = Engine::new(&cfg.detect, rules)?;
         let r = reloader.clone();
         state.on_reload(move || Ok(serde_json::to_value(r.reload()?)?));
         let n = notify.clone();
@@ -703,10 +706,13 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
         let st = state.clone();
         st.touch_sensor(&name, role, None, true);
         let on_stats: StatsFn = Box::new(move |s| st.touch_sensor(&name, role, Some(snapshot_json(s, &drops)), true));
-        let pods = match &cluster {
-            Some(names) => Some(names.enricher()),
-            None => ids_host::kubernetes::namer(&cfg.kubernetes)?,
+        let (pods, addrs) = match &cluster {
+            Some(names) => (Some(names.enricher()), Some(names.addr_namer())),
+            None => ids_host::kubernetes::namers(&cfg.kubernetes)?.unzip(),
         };
+        if let Some(addrs) = addrs {
+            engine.name_pods(addrs);
+        }
         let enrich = pipeline::enrichers([tracking.as_ref().and_then(|t| t.enricher()), pods]);
         engine_handle =
             Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, updates, on_stats, enrich));
