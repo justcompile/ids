@@ -637,6 +637,11 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
     let mut host_agent = None;
     // Kept until the engine has stopped.
     let mut tracking = None;
+    // The collector names what its senders could not: pods on other nodes.
+    let cluster = ids_host::kubernetes::PodNames::start_cluster(&cfg.kubernetes)?;
+    if let Some(names) = cluster.clone() {
+        state.on_ingest(move |a| names.name_or_wait(a));
+    }
     if !roles.is_empty() {
         let rules = pipeline::rules(cfg, explicit_rules)?;
         let (reloader, updates) = origin.reloader(&rules);
@@ -684,7 +689,10 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
         let st = state.clone();
         st.touch_sensor(&name, role, None, true);
         let on_stats: StatsFn = Box::new(move |s| st.touch_sensor(&name, role, Some(snapshot_json(s, &drops)), true));
-        let pods = ids_host::kubernetes::namer(&cfg.kubernetes)?;
+        let pods = match &cluster {
+            Some(names) => Some(names.enricher()),
+            None => ids_host::kubernetes::namer(&cfg.kubernetes)?,
+        };
         let enrich = pipeline::enrichers([tracking.as_ref().and_then(|t| t.enricher()), pods]);
         engine_handle =
             Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, updates, on_stats, enrich));

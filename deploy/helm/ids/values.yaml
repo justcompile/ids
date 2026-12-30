@@ -15,6 +15,9 @@ token: ""
 collector:
   enabled: true
   port: 8080
+  # Name pods on other nodes than an alert's sender: the collector watches
+  # every pod and Service, with get, list and watch on those.
+  podNames: true
   resources:
     requests: { cpu: 50m, memory: 64Mi }
     limits: { memory: 512Mi }

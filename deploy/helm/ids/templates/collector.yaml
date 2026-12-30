@@ -21,7 +21,13 @@ spec:
       annotations:
         checksum/config: {{ .Values.config | sha256sum }}
     spec:
+      {{- if .Values.collector.podNames }}
+      # To name pods on other nodes than an alert's sender (rbac.yaml).
+      serviceAccountName: {{ include "ids.fullname" . }}-collector
+      automountServiceAccountToken: true
+      {{- else }}
       automountServiceAccountToken: false
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

@@ -142,7 +142,8 @@ jobs:
       # The runner image has kind, kubectl and helm.
       - run: kind version && kubectl version --client && helm version --short
       # The image from the Linux release build, deployed with the Helm chart to
-      # a one-node cluster; a pod's activity must raise a network alert that
-      # names its container, and a host alert.
+      # a two-node cluster; a pod's activity must raise network and host
+      # alerts that name its container, its pod and the pods and Services
+      # behind their addresses, on both nodes (deploy/kind/test.sh).
       - run: make image CONTAINER=docker
       - run: make kind-test CONTAINER=docker CNI=${{ matrix.cni }}
