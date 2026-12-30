@@ -347,8 +347,13 @@ The complications:
    - The `src_k8s` and `dst_k8s` fields, matched by time: done for pods
      on the agent's node and Services (the `host` container also watches
      Services; the `network` container asks it).
+   - Collector-side naming of pods on other nodes: done. The collector
+     watches every pod, with addresses indexed, and names what alerts sent
+     to it leave unnamed. A pod's address reaches the API only after its
+     first programs can use it, so an alert that may be about a pod just
+     started is held back up to 5 s for it. The kind test has two nodes,
+     with the probe and the collector on different ones.
    - Rules and suppressions on them.
-   - Collector-side naming of pods on other nodes.
    - Anomaly baselines per workload, with first-seen destinations.
 
    Done when a pod replaced by a new replica is judged against its

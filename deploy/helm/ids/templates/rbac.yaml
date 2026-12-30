@@ -1,38 +1,46 @@
-{{- if and .Values.agent.host.enabled .Values.agent.podNames }}
-# The agent's host container reads the pods on its node and the cluster's
-# Services, to name them in alerts: get, list and watch on those, and
-# nothing else.
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: {{ include "ids.fullname" . }}-agent
-  labels:
-    {{- include "ids.labels" . | nindent 4 }}
-automountServiceAccountToken: false
----
+{{- $agent := and .Values.agent.host.enabled .Values.agent.podNames }}
+{{- $collector := and .Values.collector.enabled .Values.collector.podNames }}
+{{- if or $agent $collector }}
+# Reading pods and Services, to name them in alerts: get, list and watch on
+# those, and nothing else. The agent's host container watches its node's
+# pods; the collector watches every pod, for pods on other nodes than an
+# alert's sender.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "ids.fullname" . }}-agent
+  name: {{ include "ids.fullname" . }}-pods
   labels:
     {{- include "ids.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: [pods, services]
     verbs: [get, list, watch]
+{{- range $who := list "agent" "collector" }}
+{{- if (eq $who "agent" | ternary $agent $collector) }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "ids.fullname" $ }}-{{ $who }}
+  labels:
+    {{- include "ids.labels" $ | nindent 4 }}
+automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "ids.fullname" . }}-agent
+  # Not the name of the binding before it: its role cannot change.
+  name: {{ include "ids.fullname" $ }}-{{ $who }}-pods
   labels:
-    {{- include "ids.labels" . | nindent 4 }}
+    {{- include "ids.labels" $ | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "ids.fullname" . }}-agent
+  name: {{ include "ids.fullname" $ }}-pods
 subjects:
   - kind: ServiceAccount
-    name: {{ include "ids.fullname" . }}-agent
-    namespace: {{ .Release.Namespace }}
+    name: {{ include "ids.fullname" $ }}-{{ $who }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+{{- end }}
 {{- end }}

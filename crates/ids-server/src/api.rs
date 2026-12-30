@@ -50,13 +50,26 @@ pub async fn serve(
         st.begin_shutdown();
     };
     let stopping = state.shutting_down();
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(graceful).into_future();
-    tokio::select! {
-        res = server => res?,
+    // Alerts held back for names that may yet come, tried again.
+    let held = state.clone();
+    let retrying = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
+        loop {
+            tick.tick().await;
+            held.retry_pending(false);
+        }
+    });
+    let server = axum::serve(listener, router(state.clone())).with_graceful_shutdown(graceful).into_future();
+    let res = tokio::select! {
+        res = server => res,
         _ = async { stopping.await; tokio::time::sleep(SHUTDOWN_GRACE).await } => {
             tracing::warn!("connections still open after {}s; stopping anyway", SHUTDOWN_GRACE.as_secs());
+            Ok(())
         }
-    }
+    };
+    retrying.abort();
+    state.retry_pending(true);
+    res?;
     Ok(())
 }
 
@@ -144,7 +157,7 @@ async fn ingest(State(st): State<Arc<ServerState>>, headers: HeaderMap, Json(bat
         if a.sensor.is_empty() {
             a.sensor.clone_from(&batch.sensor);
         }
-        st.record(a);
+        st.ingest(a);
     }
     Json(serde_json::json!({ "accepted": n })).into_response()
 }

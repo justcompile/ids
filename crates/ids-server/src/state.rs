@@ -84,7 +84,21 @@ pub struct ServerState {
     shutdown: watch::Sender<bool>,
     /// Unset when this process only collects.
     reload: OnceLock<ReloadFn>,
+    /// Adds what the collector knows to alerts sent to it: names in
+    /// Kubernetes, for pods on other nodes than the sender's.
+    on_ingest: OnceLock<IngestFn>,
+    /// Alerts held back for [`on_ingest`](Self::on_ingest) to try again,
+    /// until when.
+    pending: Mutex<Vec<(Instant, Alert)>>,
 }
+
+/// Returns whether the alert is worth trying again shortly.
+type IngestFn = Box<dyn Fn(&mut Alert) -> bool + Send + Sync>;
+
+/// How long an alert is held back for names that may yet come.
+pub const HOLD_FOR_NAMES: std::time::Duration = std::time::Duration::from_secs(5);
+/// Alerts held back at most; beyond that, they are kept as they are.
+const MAX_PENDING: usize = 10_000;
 
 /// Sensors not heard from for this long are shown as offline.
 pub const SENSOR_TIMEOUT_SECS: i64 = 60;
@@ -107,7 +121,46 @@ impl ServerState {
             started_at: Timestamp::now(),
             shutdown: watch::Sender::new(false),
             reload: OnceLock::new(),
+            on_ingest: OnceLock::new(),
+            pending: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Sets what is done to each alert sent to `/api/ingest` before it is
+    /// kept: `f` returns whether to try again shortly, as when a name may
+    /// yet come. Only the first call counts.
+    pub fn on_ingest(&self, f: impl Fn(&mut Alert) -> bool + Send + Sync + 'static) {
+        let _ = self.on_ingest.set(Box::new(f));
+    }
+
+    /// Records an alert sent to `/api/ingest`, or holds it back for a while.
+    pub fn ingest(&self, mut alert: Alert) {
+        if let Some(f) = self.on_ingest.get() {
+            if f(&mut alert) {
+                let mut pending = self.pending.lock().unwrap();
+                if pending.len() < MAX_PENDING {
+                    pending.push((Instant::now() + HOLD_FOR_NAMES, alert));
+                    return;
+                }
+            }
+        }
+        self.record(alert);
+    }
+
+    /// Tries alerts held back again, and records those done with or held
+    /// long enough (all of them, with `all`).
+    pub fn retry_pending(&self, all: bool) {
+        let held = std::mem::take(&mut *self.pending.lock().unwrap());
+        let mut still = Vec::new();
+        for (until, mut alert) in held {
+            let again = self.on_ingest.get().is_some_and(|f| f(&mut alert));
+            if again && !all && Instant::now() < until {
+                still.push((until, alert));
+            } else {
+                self.record(alert);
+            }
+        }
+        self.pending.lock().unwrap().extend(still);
     }
 
     /// Sets what `POST /api/rules/reload` does. Only the first call counts.
@@ -377,6 +430,32 @@ mod tests {
             .src(src.parse().unwrap(), None);
         a.sensor = "s1".into();
         a
+    }
+
+    #[test]
+    fn names_alerts_sent_to_it() {
+        let st = ServerState::new(10, None);
+        st.ingest(alert(Severity::Low, "10.0.0.1", "R"));
+        // Named the second time it is tried.
+        st.on_ingest(|a| {
+            a.tags.push("tried".into());
+            a.tags.len() < 2
+        });
+        let a = alert(Severity::Low, "10.0.0.2", "R");
+        let id = a.id.clone();
+        st.ingest(a);
+        assert!(st.get(&id).is_none(), "held back");
+        st.retry_pending(false);
+        assert_eq!(st.get(&id).unwrap().tags, ["tried", "tried"]);
+        // Kept anyway when stopping.
+        st.pending.lock().unwrap().push((Instant::now() + HOLD_FOR_NAMES, alert(Severity::Low, "10.0.0.4", "R")));
+        st.retry_pending(true);
+        assert!(st.pending.lock().unwrap().is_empty());
+        // Its own alerts were named as they were made.
+        let own = alert(Severity::Low, "10.0.0.3", "R");
+        let id = own.id.clone();
+        st.record(own);
+        assert!(st.get(&id).unwrap().tags.is_empty());
     }
 
     #[test]

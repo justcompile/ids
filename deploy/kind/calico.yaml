@@ -1,7 +1,11 @@
 # A kind cluster for Calico (CNI=calico deploy/kind/test.sh): no kindnet, and
-# Calico's default pool for pods.
+# Calico's default pool for pods; a control plane and a worker, as in
+# kindnet.yaml.
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+nodes:
+  - role: control-plane
+  - role: worker
 networking:
   disableDefaultCNI: true
   podSubnet: 192.168.0.0/16

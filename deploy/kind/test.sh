@@ -7,7 +7,9 @@
 # Both must name the pod as the Kubernetes API does (default/ids-probe): the
 # host container from the API, the network container by asking it. The
 # network alert must also name its addresses: the probe pod, and the
-# collector's Service or pod.
+# collector's Service or pod. The cluster has two nodes, and the collector
+# runs on the other one: the alert its node's sensor raises, about a pod it
+# cannot know, must be named by the collector.
 #
 # Usage: make image kind-test, or deploy/kind/test.sh. Environment:
 #   IMAGE      the image to load (default localhost/ids:dev)
@@ -82,7 +84,7 @@ if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
         k -n kube-system rollout status daemonset/calico-node --timeout 5m
         k wait --for=condition=Ready nodes --all --timeout 3m
     else
-        kind create cluster --name "$CLUSTER" --wait 180s
+        kind create cluster --name "$CLUSTER" --config "$here/kindnet.yaml" --wait 180s
     fi
 fi
 
@@ -107,21 +109,30 @@ api() { k get --raw "/api/v1/namespaces/$NS/services/$RELEASE-collector:8080/pro
 # Python for JSON; -I so nothing in the current directory is imported.
 py() { python3 -I -c "$@"; }
 
-log "waiting for the node's agent and sensor to report"
-node=$(k get nodes -o jsonpath='{.items[0].metadata.name}')
+log "waiting for each node's agent and sensor to report"
+# The probe runs on the control plane; the collector, which the control
+# plane's taint keeps off it, on the worker.
+node=$(k get nodes -l node-role.kubernetes.io/control-plane -o jsonpath='{.items[0].metadata.name}')
+collector_node=$(k -n "$NS" get pod -l app.kubernetes.io/component=collector \
+    -o jsonpath='{.items[0].spec.nodeName}')
+want=$(k get nodes -o jsonpath='{range .items[*]}{.metadata.name} agent {.metadata.name} sensor {end}' |
+    py 'import sys; w = sys.stdin.read().split(); print(" ".join(sorted("%s/%s" % p for p in zip(w[::2], w[1::2]))))')
 for _ in $(seq 60); do
-    roles=$(api /api/stats | py 'import json,sys; print(" ".join(sorted(s["role"] for s in json.load(sys.stdin)["sensors"])))' || true)
-    [ "$roles" = "agent sensor" ] && break
+    roles=$(api /api/stats | py 'import json,sys; print(" ".join(sorted("%s/%s" % (s["name"], s["role"]) for s in json.load(sys.stdin)["sensors"])))' || true)
+    [ "$roles" = "$want" ] && break
     sleep 2
 done
-echo "reporting from $node: ${roles:-nothing}"
-[ "$roles" = "agent sensor" ]
+echo "reporting: ${roles:-nothing}"
+echo "probe on $node, collector on $collector_node"
+[ "$roles" = "$want" ]
+[ "$node" != "$collector_node" ]
 
 log "running a pod that misbehaves"
 # At once: the sensor must open the pod's interface as it appears. The ids
 # image has bash, whose /dev/tcp makes the request: nothing to pull.
 k -n default delete pod ids-probe --ignore-not-found --wait >/dev/null
 k -n default run ids-probe --image="$IMAGE" --image-pull-policy=Never --restart=Never \
+    --overrides='{"apiVersion": "v1", "spec": {"nodeName": "'"$node"'"}}' \
     --command -- bash -c '
         exec 3<>"/dev/tcp/'"$RELEASE-collector.$NS"'.svc/8080"
         printf "GET / HTTP/1.1\r\nHost: ids\r\nUser-Agent: nikto/2.5\r\nConnection: close\r\n\r\n" >&3
@@ -137,7 +148,7 @@ echo "probe container: $container, pod: $pod"
 log "checking the collector's alerts"
 check='
 import json, sys
-want, pod, node, ns, collector = sys.argv[1:6]
+want, pod, node, ns, collector, collector_node = sys.argv[1:7]
 alerts = json.load(sys.stdin)["alerts"]
 def show(a):
     p = a.get("process") or {}
@@ -164,13 +175,19 @@ def addressed(a):
         d.get("service") == collector or (d.get("workload") or "") == "Deployment/" + collector)
     return s.get("namespace") == "default" and s.get("pod") == "ids-probe" and to_collector
 net_named = [a for a in net if named(a) and addressed(a)]
+# Seen arriving at the collector, on its node: the probe, on another node,
+# is named by the collector, which watches every pod.
+remote = [a for a in alerts if a["rule_id"] == "NET-1004" and a["sensor"] == collector_node
+          and (a.get("src_k8s") or {}).get("pod") == "ids-probe"
+          and (a.get("src_k8s") or {}).get("node") == node]
 print("naming the probe container and pod: network alert", bool(net), "| host alert", bool(host),
-      "| naming default/ids-probe: network alert", bool(net_named), "| host alert", bool(host_named))
-ok = bool(net_named) and bool(host_named)
+      "| naming default/ids-probe: network alert", bool(net_named), "| host alert", bool(host_named),
+      "| from the other node", bool(remote))
+ok = bool(net_named) and bool(host_named) and bool(remote)
 sys.exit(0 if ok else 1)
 '
 for _ in $(seq 30); do
-    if api "/api/alerts?limit=100" | py "$check" "$container" "$pod" "$node" "$NS" "$RELEASE-collector" >"$work/result"; then
+    if api "/api/alerts?limit=100" | py "$check" "$container" "$pod" "$node" "$NS" "$RELEASE-collector" "$collector_node" >"$work/result"; then
         cat "$work/result"
         log "ok"
         exit 0

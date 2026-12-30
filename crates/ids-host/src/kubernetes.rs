@@ -32,6 +32,13 @@ const ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const KEEP_DELETED: Duration = Duration::from_secs(600);
 /// A node runs 110 pods by default; this is far more.
 const MAX_PODS: usize = 10_000;
+/// Kubernetes is tested with 150,000 pods in a cluster.
+const MAX_CLUSTER_PODS: usize = 200_000;
+/// How long after a pod starts it may still be waiting for its address to be
+/// reported.
+const AWAIT_IP_FOR: SignedDuration = SignedDuration::from_secs(60);
+/// How often deleted pods and Services are forgotten.
+const SWEEP_EVERY: Duration = Duration::from_secs(10);
 /// Kubernetes is tested with 10,000 Services in a cluster.
 const MAX_SERVICES: usize = 50_000;
 /// An address fits a pod or Service from this long before the time the API
@@ -57,6 +64,8 @@ struct Pod {
     started: Timestamp,
     ended: Option<Timestamp>,
     deleted: Option<Instant>,
+    /// Started on its node, but its address not in the API yet.
+    awaiting_ip: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -88,11 +97,34 @@ impl std::fmt::Display for Resource {
     }
 }
 
-/// The pods on this node and the cluster's Services, by UID.
-#[derive(Debug, Default)]
+/// The pods watched (this node's, or the cluster's) and the cluster's
+/// Services, by UID, with their UIDs by address.
+#[derive(Debug)]
 pub struct PodTable {
     pods: HashMap<String, Pod>,
     services: HashMap<String, Service>,
+    pod_ips: HashMap<IpAddr, Vec<String>>,
+    service_ips: HashMap<IpAddr, Vec<String>>,
+    /// Pods that have started but whose addresses are not known yet.
+    awaiting: std::collections::HashSet<String>,
+    max_pods: usize,
+    swept: Option<Instant>,
+}
+
+impl Default for PodTable {
+    fn default() -> PodTable {
+        PodTable::with_limit(MAX_PODS)
+    }
+}
+
+/// Adds `uid` to `ips`'s entries in `index`.
+fn index(index: &mut HashMap<IpAddr, Vec<String>>, ips: &[IpAddr], uid: &str) {
+    for ip in ips {
+        let uids = index.entry(*ip).or_default();
+        if !uids.iter().any(|u| u == uid) {
+            uids.push(uid.to_string());
+        }
+    }
 }
 
 /// Whether an address held from `started` until `ended` was held at `at`.
@@ -101,6 +133,18 @@ fn held(started: Timestamp, ended: Option<Timestamp>, at: Timestamp) -> bool {
 }
 
 impl PodTable {
+    fn with_limit(max_pods: usize) -> PodTable {
+        PodTable {
+            pods: HashMap::new(),
+            services: HashMap::new(),
+            pod_ips: HashMap::new(),
+            service_ips: HashMap::new(),
+            awaiting: Default::default(),
+            max_pods,
+            swept: None,
+        }
+    }
+
     /// The names for a process in pod `uid`, in container `container` (a
     /// 12-character id) if known.
     pub fn lookup(&self, uid: &str, container: Option<&str>) -> Option<K8sPod> {
@@ -117,9 +161,10 @@ impl PodTable {
     /// The pod or Service that had address `ip` at `at`: of two, the later
     /// to start, as an address is given out again only once it is free.
     pub fn lookup_addr(&self, ip: IpAddr, at: Timestamp) -> Option<K8sEndpoint> {
-        let pod = self
-            .pods
-            .values()
+        let uids = |index: &HashMap<IpAddr, Vec<String>>| index.get(&ip).cloned().unwrap_or_default();
+        let pod = uids(&self.pod_ips)
+            .iter()
+            .filter_map(|uid| self.pods.get(uid))
             .filter(|p| p.ips.contains(&ip) && held(p.started, p.ended, at))
             .max_by_key(|p| p.started);
         if let Some(p) = pod {
@@ -131,12 +176,21 @@ impl PodTable {
                 node: p.node.clone(),
             });
         }
-        let s = self
-            .services
-            .values()
+        let s = uids(&self.service_ips)
+            .iter()
+            .filter_map(|uid| self.services.get(uid))
             .filter(|s| s.ips.contains(&ip) && held(s.started, s.ended, at))
             .max_by_key(|s| s.started)?;
         Some(K8sEndpoint { namespace: s.namespace.clone(), service: Some(s.name.clone()), ..Default::default() })
+    }
+
+    /// Whether a pod started around `at` might have had an address then
+    /// that the API has not given yet: the kubelet reports it after the
+    /// pod's first programs may have used it.
+    pub fn awaiting_address(&self, at: Timestamp) -> bool {
+        self.awaiting.iter().filter_map(|uid| self.pods.get(uid)).any(|p| {
+            p.awaiting_ip && p.ended.is_none() && p.started - START_SLACK <= at && at - p.started < AWAIT_IP_FOR
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -175,10 +229,17 @@ impl PodTable {
                     pod.started = pod.started.min(old.started);
                     pod.ended = old.ended.or(pod.ended);
                 }
+                pod.awaiting_ip &= pod.ips.is_empty() && pod.ended.is_none() && deleted.is_none();
+                if pod.awaiting_ip {
+                    self.awaiting.insert(uid.clone());
+                } else {
+                    self.awaiting.remove(&uid);
+                }
                 if deleted.is_some() {
                     pod.ended.get_or_insert(now);
                     pod.deleted = deleted;
                 }
+                index(&mut self.pod_ips, &pod.ips, &uid);
                 self.pods.insert(uid, pod);
             }
             Resource::Services => {
@@ -190,10 +251,17 @@ impl PodTable {
                     svc.ended = Some(now);
                     svc.deleted = deleted;
                 }
+                index(&mut self.service_ips, &svc.ips, &uid);
                 self.services.insert(uid, svc);
             }
         }
-        self.sweep();
+        // Not on every event: a cluster's pods are many, and change often.
+        if self.swept.is_none_or(|t| t.elapsed() >= SWEEP_EVERY)
+            || self.pods.len() > self.max_pods
+            || self.services.len() > MAX_SERVICES
+        {
+            self.sweep();
+        }
     }
 
     /// A full list: those not in it are gone.
@@ -231,7 +299,13 @@ impl PodTable {
     /// Forgets what was deleted long ago, and the oldest deleted beyond the
     /// limits.
     fn sweep(&mut self) {
-        fn trim<T>(map: &mut HashMap<String, T>, deleted: impl Fn(&T) -> Option<Instant>, max: usize) {
+        self.swept = Some(Instant::now());
+        fn trim<T>(
+            map: &mut HashMap<String, T>,
+            index: &mut HashMap<IpAddr, Vec<String>>,
+            deleted: impl Fn(&T) -> Option<Instant>,
+            max: usize,
+        ) {
             map.retain(|_, v| deleted(v).is_none_or(|t| t.elapsed() < KEEP_DELETED));
             if map.len() > max {
                 let mut gone: Vec<(Instant, String)> =
@@ -241,9 +315,15 @@ impl PodTable {
                     map.remove(&uid);
                 }
             }
+            index.retain(|_, uids| {
+                uids.retain(|u| map.contains_key(u));
+                !uids.is_empty()
+            });
         }
-        trim(&mut self.pods, |p| p.deleted, MAX_PODS);
-        trim(&mut self.services, |s| s.deleted, MAX_SERVICES);
+        trim(&mut self.pods, &mut self.pod_ips, |p| p.deleted, self.max_pods);
+        trim(&mut self.services, &mut self.service_ips, |s| s.deleted, MAX_SERVICES);
+        let pods = &self.pods;
+        self.awaiting.retain(|uid| pods.contains_key(uid));
     }
 }
 
@@ -329,6 +409,9 @@ fn parse_pod(v: &Value, now: Timestamp) -> Option<(String, Pod)> {
     };
     // A finished pod's address is given back, though the pod stays.
     let phase = status.and_then(|s| s.get("phase")).and_then(Value::as_str);
+    // Accepted by its kubelet (a start time), and not on the node's network.
+    let start_time = time(status.and_then(|s| s.get("startTime")));
+    let awaiting_ip = start_time.is_some() && !host_network && ips.is_empty();
     let pod = Pod {
         namespace: text(meta, "namespace")?,
         name: text(meta, "name")?,
@@ -336,9 +419,10 @@ fn parse_pod(v: &Value, now: Timestamp) -> Option<(String, Pod)> {
         node: spec.and_then(|s| text(s, "nodeName")),
         containers,
         ips,
-        started: time(status.and_then(|s| s.get("startTime"))).or(time(meta.get("creationTimestamp"))).unwrap_or(now),
+        started: start_time.or(time(meta.get("creationTimestamp"))).unwrap_or(now),
         ended: matches!(phase, Some("Succeeded" | "Failed")).then_some(now),
         deleted: None,
+        awaiting_ip,
     };
     Some((uid, pod))
 }
@@ -412,13 +496,28 @@ pub struct PodNames {
 }
 
 impl PodNames {
-    /// Starts watching this node's pods, as `cfg` asks: `None` where there
-    /// is no API to ask (`auto` outside Kubernetes).
+    /// Starts watching this node's pods and the cluster's Services, as
+    /// `cfg` asks: `None` where there is no API to ask (`auto` outside
+    /// Kubernetes).
     pub fn start(cfg: &KubernetesConfig) -> anyhow::Result<Option<PodNames>> {
+        PodNames::start_scoped(cfg, false)
+    }
+
+    /// Starts watching every pod in the cluster and its Services, as the
+    /// collector does, to name what agents could not: pods on other nodes.
+    pub fn start_cluster(cfg: &KubernetesConfig) -> anyhow::Result<Option<PodNames>> {
+        PodNames::start_scoped(cfg, true)
+    }
+
+    fn start_scoped(cfg: &KubernetesConfig, cluster: bool) -> anyhow::Result<Option<PodNames>> {
         if cfg.enabled == Toggle::Off {
             return Ok(None);
         }
-        let api = match Api::in_cluster(cfg.node_name()) {
+        let node = match cluster {
+            true => Ok(None),
+            false => cfg.node_name().map(Some).context("the node's name is unknown: set kubernetes.node or $NODE_NAME"),
+        };
+        let api = match node.and_then(Api::in_cluster) {
             Ok(api) => api,
             Err(e) if cfg.enabled == Toggle::Auto => {
                 tracing::debug!("not naming pods: {e:#}");
@@ -426,8 +525,14 @@ impl PodNames {
             }
             Err(e) => return Err(e.context("kubernetes.enabled = true")),
         };
-        tracing::info!("naming pods on node {} and Services from the Kubernetes API at {}", api.node, api.base);
-        let names = PodNames { table: Default::default(), stop: Arc::new(AtomicBool::new(false)) };
+        match &api.node {
+            Some(node) => {
+                tracing::info!("naming pods on node {node} and Services from the Kubernetes API at {}", api.base)
+            }
+            None => tracing::info!("naming the cluster's pods and Services from the Kubernetes API at {}", api.base),
+        }
+        let table = PodTable::with_limit(if cluster { MAX_CLUSTER_PODS } else { MAX_PODS });
+        let names = PodNames { table: Arc::new(RwLock::new(table)), stop: Arc::new(AtomicBool::new(false)) };
         let api = Arc::new(api);
         for what in [Resource::Pods, Resource::Services] {
             let (api, table, stop) = (api.clone(), names.table.clone(), names.stop.clone());
@@ -440,8 +545,18 @@ impl PodNames {
     /// Adds names to an alert: its process's pod, and its addresses' pods or
     /// Services.
     pub fn name(&self, alert: &mut Alert) {
+        self.name_or_wait(alert);
+    }
+
+    /// [`name`](Self::name), and whether an address left unnamed might yet
+    /// be named, by a pod that had started then and whose address the API
+    /// has not given yet: worth asking again shortly.
+    pub fn name_or_wait(&self, alert: &mut Alert) -> bool {
         let t = self.table.read().unwrap_or_else(|e| e.into_inner());
         name_alert(alert, |uid, c| t.lookup(uid, c), |ip, at| t.lookup_addr(ip, at));
+        let unnamed =
+            (alert.src_ip.is_some() && alert.src_k8s.is_none()) || (alert.dst_ip.is_some() && alert.dst_k8s.is_none());
+        unnamed && t.awaiting_address(alert.timestamp)
     }
 
     pub fn enricher(&self) -> Enricher {
@@ -464,7 +579,8 @@ enum Ended {
 
 struct Api {
     base: String,
-    node: String,
+    /// This node, whose pods are watched; `None` for every pod.
+    node: Option<String>,
     token_file: PathBuf,
     /// For lists, with a time limit; for watches, which last minutes.
     agent: ureq::Agent,
@@ -482,7 +598,6 @@ impl Api {
         if !token_file.exists() {
             bail!("no service account token in {ACCOUNT}");
         }
-        let node = node.context("the node's name is unknown: set kubernetes.node or $NODE_NAME")?;
         let ca = std::fs::read(dir.join("ca.crt")).with_context(|| format!("reading {ACCOUNT}/ca.crt"))?;
         let certs = ureq::tls::parse_pem(&ca)
             .filter_map(|item| match item {
@@ -550,9 +665,12 @@ impl Api {
 
     fn url(&self, what: Resource, query: &str) -> String {
         match what {
-            Resource::Pods => {
-                format!("{}/api/v1/pods?fieldSelector=spec.nodeName%3D{}&{query}", self.base, encode(&self.node))
-            }
+            Resource::Pods => match &self.node {
+                Some(node) => {
+                    format!("{}/api/v1/pods?fieldSelector=spec.nodeName%3D{}&{query}", self.base, encode(node))
+                }
+                None => format!("{}/api/v1/pods?{query}", self.base),
+            },
             Resource::Services => format!("{}/api/v1/services?{query}", self.base),
         }
     }
@@ -840,6 +958,63 @@ mod tests {
         host["spec"]["hostNetwork"] = json!(true);
         t.apply_to(Resource::Pods, "ADDED", &host, t0);
         assert_eq!(t.lookup_addr(ip("172.18.0.2"), ts("2026-12-30T10:00:30Z")), None);
+    }
+
+    #[test]
+    fn names_the_cluster_s_pods_by_address() {
+        // Many pods, as a collector watching the cluster has: found by the
+        // index, which forgets them with the pods.
+        let mut t = PodTable::with_limit(MAX_CLUSTER_PODS);
+        let t0 = ts("2026-12-30T10:00:00Z");
+        for i in 0..2000 {
+            let addr = format!("10.{}.{}.{}", 1 + i / 65536, (i / 256) % 256, i % 256);
+            let p = addressed(&format!("u{i}"), &format!("p{i}"), &addr, "2026-12-30T10:00:00Z", "Running");
+            t.apply_to(Resource::Pods, "ADDED", &p, t0);
+        }
+        // 7 * 256 + 207 = 1999.
+        let k = t.lookup_addr(ip("10.1.7.207"), ts("2026-12-30T10:00:30Z")).unwrap();
+        assert_eq!(k.pod.as_deref(), Some("p1999"));
+        assert_eq!(t.pod_ips[&ip("10.1.7.207")], ["u1999"]);
+        t.apply_to(
+            Resource::Pods,
+            "DELETED",
+            &addressed("u5", "p5", "10.1.0.5", "2026-12-30T10:00:00Z", "Running"),
+            t0,
+        );
+        t.pods.get_mut("u5").unwrap().deleted = Some(Instant::now() - KEEP_DELETED * 2);
+        t.sweep();
+        assert!(!t.pod_ips.contains_key(&ip("10.1.0.5")));
+        assert!(t.pod_ips.contains_key(&ip("10.1.0.6")));
+    }
+
+    #[test]
+    fn knows_when_an_address_may_yet_be_named() {
+        let names = PodNames { table: Default::default(), stop: Default::default() };
+        let t0 = ts("2026-12-30T10:00:00Z");
+        let mut a = Alert::new(
+            ids_core::AlertSource::Network,
+            ids_core::DetectionKind::Signature,
+            ids_core::Severity::High,
+            "R",
+            "t",
+        );
+        a.timestamp = ts("2026-12-30T10:00:01Z");
+        a.src_ip = Some(ip("10.244.1.7"));
+        assert!(!names.name_or_wait(&mut a.clone()));
+        // Started, its address not reported yet: worth waiting for.
+        let mut p = addressed("u1", "web-a", "10.244.1.7", "2026-12-30T10:00:00Z", "Running");
+        p["status"].as_object_mut().unwrap().retain(|k, _| k != "podIP" && k != "podIPs");
+        names.table.write().unwrap().apply_to(Resource::Pods, "ADDED", &p, t0);
+        assert!(names.name_or_wait(&mut a.clone()));
+        // Not for an alert long after it started.
+        let mut late = a.clone();
+        late.timestamp = ts("2026-12-30T10:05:00Z");
+        assert!(!names.name_or_wait(&mut late));
+        // Its address arrives: named, and nothing left to wait for.
+        let p = addressed("u1", "web-a", "10.244.1.7", "2026-12-30T10:00:00Z", "Running");
+        names.table.write().unwrap().apply_to(Resource::Pods, "MODIFIED", &p, t0);
+        assert!(!names.name_or_wait(&mut a));
+        assert_eq!(a.src_k8s.unwrap().pod.as_deref(), Some("web-a"));
     }
 
     #[test]
