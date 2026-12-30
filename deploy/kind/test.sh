@@ -10,13 +10,23 @@
 # Usage: make image kind-test, or deploy/kind/test.sh. Environment:
 #   IMAGE      the image to load (default localhost/ids:dev)
 #   CONTAINER  podman or docker (default: whichever is installed)
-#   CLUSTER    the kind cluster's name (default ids-test); created if missing
+#   CNI        kindnet (kind's own, the default) or calico
+#   CLUSTER    the kind cluster's name (default ids-test, or ids-test-calico);
+#              created if missing
 #   KEEP=1     keep the cluster afterwards (it is deleted only if this made it)
 set -euo pipefail
 
 IMAGE=${IMAGE:-localhost/ids:dev}
 CONTAINER=${CONTAINER:-$(command -v podman || command -v docker)}
-CLUSTER=${CLUSTER:-ids-test}
+CNI=${CNI:-kindnet}
+# Calico's manifest, pinned to the release and its digest.
+CALICO_VERSION=v3.33.1
+CALICO_SHA256=3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495
+case $CNI in
+    kindnet) CLUSTER=${CLUSTER:-ids-test} interfaces='veth*' ;;
+    calico) CLUSTER=${CLUSTER:-ids-test-calico} interfaces='cali*' ;;
+    *) echo "CNI must be kindnet or calico, not $CNI" >&2; exit 2 ;;
+esac
 NS=ids
 RELEASE=ids
 here=$(cd "$(dirname "$0")" && pwd)
@@ -31,12 +41,6 @@ log() { printf '\n== %s\n' "$*"; }
 k() { kubectl --context "$ctx" "$@"; }
 
 created=
-if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
-    log "creating kind cluster $CLUSTER"
-    kind create cluster --name "$CLUSTER" --wait 180s
-    created=1
-fi
-
 work=$(mktemp -d)
 # shellcheck disable=SC2329 # run by the trap
 finish() {
@@ -46,7 +50,7 @@ finish() {
         k -n "$NS" logs -l app.kubernetes.io/component=agent --all-containers --prefix --tail=60 || true
         k -n "$NS" get pods -o wide || true
     fi
-    rm -f "$work/image.tar" "$work/result"
+    rm -f "$work/image.tar" "$work/result" "$work/calico.yaml"
     rmdir "$work"
     if [ -n "$created" ] && [ -z "${KEEP:-}" ]; then
         log "deleting kind cluster $CLUSTER"
@@ -56,6 +60,30 @@ finish() {
 }
 trap finish EXIT
 
+sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+
+if ! kind get clusters 2>/dev/null | grep -qx "$CLUSTER"; then
+    log "creating kind cluster $CLUSTER ($CNI)"
+    created=1
+    if [ "$CNI" = calico ]; then
+        # Not ready until it has a CNI.
+        kind create cluster --name "$CLUSTER" --config "$here/calico.yaml"
+        log "installing Calico $CALICO_VERSION"
+        curl -fsSL -o "$work/calico.yaml" \
+            "https://raw.githubusercontent.com/projectcalico/calico/$CALICO_VERSION/manifests/calico.yaml"
+        got=$(sha256 "$work/calico.yaml")
+        if [ "$got" != "$CALICO_SHA256" ]; then
+            echo "calico.yaml: sha256 $got, not $CALICO_SHA256" >&2
+            exit 1
+        fi
+        k apply -f "$work/calico.yaml" >/dev/null
+        k -n kube-system rollout status daemonset/calico-node --timeout 5m
+        k wait --for=condition=Ready nodes --all --timeout 3m
+    else
+        kind create cluster --name "$CLUSTER" --wait 180s
+    fi
+fi
+
 log "loading $IMAGE"
 "$CONTAINER" save -o "$work/image.tar" "$IMAGE"
 kind load image-archive "$work/image.tar" --name "$CLUSTER"
@@ -63,7 +91,8 @@ kind load image-archive "$work/image.tar" --name "$CLUSTER"
 log "installing the chart"
 repo=${IMAGE%:*} tag=${IMAGE##*:}
 helm --kube-context "$ctx" upgrade --install "$RELEASE" "$chart" --namespace "$NS" --create-namespace \
-    --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never --wait --timeout 3m
+    --set image.repository="$repo" --set image.tag="$tag" --set image.pullPolicy=Never \
+    --set "agent.network.interfaces={$interfaces}" --wait --timeout 3m
 if [ -z "$created" ]; then
     # The same tag as before, for a new image: start again with it.
     k -n "$NS" rollout restart daemonset/"$RELEASE"-agent deployment/"$RELEASE"-collector

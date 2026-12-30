@@ -144,6 +144,8 @@ pub struct ConnTable {
     /// The user list is read again for an unknown user at most every 10 s.
     users_read: Option<Instant>,
     last_sweep: Timestamp,
+    /// Every connection event before this time has been applied.
+    caught_up: Timestamp,
 }
 
 impl ConnTable {
@@ -157,7 +159,13 @@ impl ConnTable {
             users: UserNames::new().ok(),
             users_read: None,
             last_sweep: Timestamp::UNIX_EPOCH,
+            caught_up: Timestamp::UNIX_EPOCH,
         }
+    }
+
+    /// Records that every event before `at` has been applied.
+    pub fn caught_up(&mut self, at: Timestamp) {
+        self.caught_up = self.caught_up.max(at);
     }
 
     pub fn len(&self) -> usize {
@@ -251,12 +259,36 @@ impl ConnTable {
         self.open.retain(|_, id| conns.contains_key(id));
     }
 
+    /// [`process_for`](Self::process_for) once the table has every event from
+    /// before the alert, or `wait` has passed. A connection's events are read
+    /// apart from packets: without waiting, a packet sent the moment the
+    /// connection is made can beat its local port to the table, and match
+    /// only by the guess for NAT, as one to a Service seen after it was
+    /// translated.
+    pub fn process_for_when_caught_up(
+        table: &std::sync::Mutex<ConnTable>,
+        alert: &Alert,
+        wait: Duration,
+    ) -> Option<AlertProcess> {
+        let until = Instant::now() + wait;
+        loop {
+            let t = table.lock().unwrap_or_else(|e| e.into_inner());
+            if t.caught_up >= alert.timestamp || Instant::now() >= until || !Self::could_match(alert) {
+                return t.process_for(alert);
+            }
+            drop(t);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn could_match(alert: &Alert) -> bool {
+        alert.source == AlertSource::Network && alert.proto.as_deref().is_none_or(|p| p.eq_ignore_ascii_case("tcp"))
+    }
+
     /// The process on this host behind a network alert's connection, if
     /// this host made it.
     pub fn process_for(&self, alert: &Alert) -> Option<AlertProcess> {
-        if alert.source != AlertSource::Network
-            || alert.proto.as_deref().is_some_and(|p| !p.eq_ignore_ascii_case("tcp"))
-        {
+        if !Self::could_match(alert) {
             return None;
         }
         let (src, dst) = (alert.src_ip?, alert.dst_ip?);
@@ -435,7 +467,10 @@ mod monitor {
             let (t, s) = (table.clone(), stop.clone());
             let handle = std::thread::Builder::new().name("ids-conns".into()).spawn(move || {
                 while !s.load(Ordering::Relaxed) {
-                    bpf.wait(Duration::from_millis(500));
+                    // Often enough for an alert waiting on the table.
+                    bpf.wait(Duration::from_millis(50));
+                    // Everything submitted before this is read below.
+                    let drained = Timestamp::now();
                     let mut events = Vec::new();
                     while let Some(item) = bpf.events.next() {
                         events.extend(ConnEvent::parse(&item));
@@ -446,6 +481,7 @@ mod monitor {
                         tracing::trace!("connection: {ev:?}");
                         table.apply(ev, now);
                     }
+                    table.caught_up(drained);
                 }
             })?;
             Ok(ConnTracker { table, stop, handle: Some(handle) })
@@ -456,7 +492,7 @@ mod monitor {
             let table = self.table.clone();
             move |alert: &mut Alert| {
                 if alert.process.is_none() {
-                    alert.process = table.lock().unwrap_or_else(|e| e.into_inner()).process_for(alert);
+                    alert.process = ConnTable::process_for_when_caught_up(&table, alert, Duration::from_millis(200));
                 }
             }
         }
@@ -615,6 +651,49 @@ mod tests {
         let mut host = a.clone();
         host.source = AlertSource::Host;
         assert_eq!(t.process_for(&host), None);
+    }
+
+    #[test]
+    fn waits_for_the_table_to_catch_up_with_the_alert() {
+        let t0: Timestamp = "2026-12-28T10:00:00Z".parse().unwrap();
+        let mut t = table();
+        // The API server, talking to the pod behind a Service.
+        t.apply(start(1, 100, "172.18.0.2:0", "10.244.0.5:8080"), t0);
+        let established = |sk, local: &str, remote: &str| ConnEvent::Result {
+            sk,
+            local: sa(local),
+            remote: sa(remote),
+            established: true,
+        };
+        t.apply(established(1, "172.18.0.2:40000", "10.244.0.5:8080"), t0);
+        // A pod connecting to the Service; its local port not read yet.
+        t.apply(start(2, 200, "10.244.0.6:0", "10.96.0.10:8080"), t0);
+        let a = alert("10.244.0.6:48990", "10.244.0.5:8080", t0);
+        // Matched now, only the guess for NAT fits: the wrong process.
+        assert_eq!(t.process_for(&a).map(|p| p.pid), Some(100));
+        let table = std::sync::Arc::new(std::sync::Mutex::new(t));
+        let reader = table.clone();
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            let mut t = reader.lock().unwrap();
+            t.apply(established(2, "10.244.0.6:48990", "10.96.0.10:8080"), t0);
+            t.caught_up(t0 + SignedDuration::from_millis(1));
+        });
+        let p = ConnTable::process_for_when_caught_up(&table, &a, Duration::from_secs(5)).unwrap();
+        late.join().unwrap();
+        assert_eq!(p.pid, 200);
+        // Once caught up, or for what cannot match, no waiting.
+        let started = Instant::now();
+        let mut udp = a.clone();
+        udp.proto = Some("udp".into());
+        udp.timestamp = t0 + SignedDuration::from_secs(60);
+        assert_eq!(ConnTable::process_for_when_caught_up(&table, &udp, Duration::from_secs(5)), None);
+        assert!(ConnTable::process_for_when_caught_up(&table, &a, Duration::from_secs(5)).is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // Never caught up: matched anyway once the wait is over.
+        let mut later = a.clone();
+        later.timestamp = t0 + SignedDuration::from_secs(60);
+        assert!(ConnTable::process_for_when_caught_up(&table, &later, Duration::from_millis(20)).is_some());
     }
 
     #[test]

@@ -131,8 +131,12 @@ jobs:
       - run: make linux-test CONTAINER=docker
 
   kind:
-    name: Kubernetes (kind)
+    name: Kubernetes (kind, ${{ matrix.cni }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cni: [kindnet, calico]
     steps:
       - uses: actions/checkout@v7
       # The runner image has kind, kubectl and helm.
@@ -141,4 +145,4 @@ jobs:
       # a one-node cluster; a pod's activity must raise a network alert that
       # names its container, and a host alert.
       - run: make image CONTAINER=docker
-      - run: make kind-test CONTAINER=docker
+      - run: make kind-test CONTAINER=docker CNI=${{ matrix.cni }}

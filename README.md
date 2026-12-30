@@ -160,7 +160,7 @@ The chart in `deploy/helm/ids` runs ids alongside any CNI. It runs a collector (
 | `host` | programs started in any pod or on the node (eBPF), the node's files and logins; names pods from the API | `DAC_READ_SEARCH`, `SYS_PTRACE`, `BPF`, `PERFMON`; the node's file system read-only at `/host` (`[agent] root`); `get`, `list` and `watch` on pods |
 | `network` | captures the node's pod interfaces, and names the process and container behind each connection | `NET_RAW`, `BPF`, `PERFMON`; neither the node's files nor any credentials |
 
-Both use the node's process and network namespaces, so the namespace must allow privileged pods (`pod-security.kubernetes.io/enforce: privileged`). Set `agent.network.interfaces` for the CNI: `veth*` (kindnet, the default), `cali*` (Calico), `lxc*` (Cilium) or `cni0` (Flannel). `make image kind-test` checks the whole thing on a kind cluster, and CI runs it.
+Both use the node's process and network namespaces, so the namespace must allow privileged pods (`pod-security.kubernetes.io/enforce: privileged`). Set `agent.network.interfaces` for the CNI: `veth*` (kindnet, the default), `cali*` (Calico), `lxc*` (Cilium) or `cni0` (Flannel). `make image kind-test` checks the whole thing on a kind cluster (`CNI=calico` for one with Calico), and CI runs both.
 
 Alerts about a process in a pod name it: `HOST-2003 … by probe[4242] (exe /tmp/probe) as root in pod shop/checkout-7d9c5-x2f4q (container app)`, with its workload (`Deployment/checkout`) in the JSON. Only the `host` container has an API token (`agent.podNames`, on by default): the `network` container asks it for names over a Unix socket in a volume the two share (`[kubernetes] socket`). What comes next is in [docs/design/kubernetes.md](docs/design/kubernetes.md).
 

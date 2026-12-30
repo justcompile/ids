@@ -319,13 +319,21 @@ The complications:
      at once was otherwise missed on its own interface.
    - **Connections to Services.** Seen after DNAT, going to a pod, a
      connection is matched by its local address and port. The older guess
-     for SNAT had named the API server, which also talked to that pod.
+     for SNAT had named the API server, which also talked to that pod. The
+     local port is known once the connection is made, which can be after
+     the first request is seen: the match waits (at most 200 ms) until
+     every connection event from before the alert has been read.
    - **The node's cgroups.** The eBPF programs send cgroup names cut to 63
      bytes, too short for `cri-containerd-<id>.scope`. The chart mounts the
      node's `/sys/fs/cgroup`, which gives the full path, pod UID included.
      A cut-off name still gives the short container ID.
 
-   Left: kind with Calico.
+   - **Calico.** `CNI=calico make kind-test` makes a cluster without
+     kindnet, installs Calico from its release manifest (pinned by version
+     and digest) and captures `cali*`. The same alerts, named the same way,
+     came with no change to ids: pods' interfaces are routed rather than
+     bridged, but each is still one interface per pod on the node. CI runs
+     both CNIs. **Phase 2 is done.**
 3. **Addresses to pods, Services, suppressions and baselines.**
    - The `src_k8s` and `dst_k8s` fields, matched by time.
    - Rules and suppressions on them.
