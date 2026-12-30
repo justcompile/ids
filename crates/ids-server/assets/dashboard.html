@@ -394,7 +394,7 @@ function matches(a) {
   const q = f.q.trim().toLowerCase();
   if (q) {
     const p = a.process || {};
-    const hay = [a.rule_id, a.title, a.description, a.src_ip, a.dst_ip, a.dst_name, p.name, p.exe, p.user, p.unit, p.container, p.pod_uid, ...(a.tags || [])].filter(Boolean).join("\n").toLowerCase();
+    const hay = [a.rule_id, a.title, a.description, a.src_ip, a.dst_ip, a.dst_name, p.name, p.exe, p.user, p.unit, p.container, p.pod_uid, p.k8s?.namespace, p.k8s?.pod, p.k8s?.workload, ...[a.src_k8s, a.dst_k8s].flatMap((k) => k ? [k.namespace, k.pod, k.service, k.workload] : []), ...(a.tags || [])].filter(Boolean).join("\n").toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
@@ -647,8 +647,10 @@ function openDrawer(a) {
   add("Rule", el("span", { class: "mono", text: a.rule_id }));
   add("Method", `${a.kind} · ${a.source}`);
   add("Sensor", a.sensor);
-  add("Source", a.src_ip ? el("span", { class: "mono", text: endpoint(a.src_ip, a.src_port) }) : null);
-  add("Destination", a.dst_ip ? el("span", { class: "mono", text: endpoint(a.dst_ip, a.dst_port) }) : null);
+  // The pod or Service an address belonged to at the time, in Kubernetes.
+  const k8sName = (k) => !k ? "" : k.pod ? ` · pod ${k.namespace}/${k.pod}${k.workload ? ` (${k.workload})` : ""}` : k.service ? ` · service ${k.namespace}/${k.service}` : "";
+  add("Source", a.src_ip ? el("span", { class: "mono", text: endpoint(a.src_ip, a.src_port) + k8sName(a.src_k8s) }) : null);
+  add("Destination", a.dst_ip ? el("span", { class: "mono", text: endpoint(a.dst_ip, a.dst_port) + k8sName(a.dst_k8s) }) : null);
   add("Destination name", a.dst_name ? el("span", { class: "mono", text: a.dst_name, title: "Looked up in DNS by the source" }) : null);
   add("Protocol", a.proto);
   if (a.process) {
@@ -659,7 +661,9 @@ function openDrawer(a) {
     add("Process", el("span", { class: "mono", text: `${p.name} (pid ${p.pid})${exe}${nat}`, title: what }));
     add("User", p.user);
     if (p.container || p.unit) add(p.container ? "Container" : "Unit", el("span", { class: "mono", text: p.container || p.unit || "", title: p.cgroup || null }));
-    add("Pod", p.pod_uid ? el("span", { class: "mono", text: p.pod_uid, title: "The Kubernetes pod's UID" }) : null);
+    const k = p.k8s;
+    const pod = k ? `${k.namespace}/${k.pod}${k.workload ? ` (${k.workload})` : ""}${k.container ? ` · container ${k.container}` : ""}` : p.pod_uid;
+    add("Pod", pod ? el("span", { class: "mono", text: pod, title: p.pod_uid ? `The Kubernetes pod's UID: ${p.pod_uid}` : null }) : null);
   }
   add("Tags", (a.tags || []).length ? el("span", {}, ...a.tags.map(tagPill)) : null);
   add("Description", a.description);

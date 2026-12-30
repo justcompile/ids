@@ -128,6 +128,14 @@ struct Conn {
     closed: Option<Timestamp>,
 }
 
+impl Conn {
+    /// Its process, for an alert matched to it.
+    fn found(&self, translated: bool) -> AlertProcess {
+        let local = Some(self.local.ip()).filter(|ip| !ip.is_unspecified());
+        AlertProcess { translated, local_ip: local, ..self.process.clone() }
+    }
+}
+
 /// An alert's (local, remote) addresses and ports, one way round.
 type Ends = ((IpAddr, Option<u16>), (IpAddr, Option<u16>));
 
@@ -201,6 +209,7 @@ impl ConnTable {
                     k8s: None,
                     cgroup,
                     translated: false,
+                    local_ip: None,
                 };
                 if let Some(old) = self.open.remove(&sk) {
                     self.close(old, now);
@@ -299,7 +308,7 @@ impl ConnTable {
             if let (Some(lp), Some(rp)) = (lport, rport) {
                 let key = (SocketAddr::new(lip, lp), SocketAddr::new(rip, rp));
                 if let Some(c) = self.by_ports.get(&key).and_then(|id| self.conns.get(id)) {
-                    return Some(c.process.clone());
+                    return Some(c.found(false));
                 }
             }
         }
@@ -322,7 +331,7 @@ impl ConnTable {
             })
             // The later of two started at once: ids grow.
             .max_by_key(|(id, c)| (c.started, **id))
-            .map(|(_, c)| c.process.clone());
+            .map(|(_, c)| c.found(false));
         found.or_else(|| self.redirected(&ends, around)).or_else(|| self.translated(alert, &ends))
     }
 
@@ -335,7 +344,7 @@ impl ConnTable {
             .filter_map(|&((lip, lport), _)| Some(SocketAddr::new(lip, lport.filter(|p| *p != 0)?)))
             .flat_map(|local| self.conns.iter().filter(move |(_, c)| c.local == local && around(c)))
             .max_by_key(|(id, c)| (c.started, **id));
-        found.map(|(_, c)| AlertProcess { translated: true, ..c.process.clone() })
+        found.map(|(_, c)| c.found(true))
     }
 
     /// A connection whose local address was translated on its way out, as
@@ -363,7 +372,7 @@ impl ConnTable {
                 }
             }
         }
-        found.map(|c| AlertProcess { translated: true, ..c.process.clone() })
+        found.map(|c| c.found(true))
     }
 }
 

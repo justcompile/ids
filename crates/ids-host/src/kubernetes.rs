@@ -1,20 +1,26 @@
-//! Names for the pods on this node, from the Kubernetes API: an alert about a
-//! process in a pod (`pod_uid`) gets the pod's namespace and name, its
-//! workload and the container's name.
+//! Names from the Kubernetes API, for alerts:
+//! - about a process in a pod (`pod_uid`): the pod's namespace and name, its
+//!   workload and the container's name (`process.k8s`);
+//! - with the address of a pod on this node, or of a Service's cluster IP:
+//!   the pod or Service that had it at the alert's time (`src_k8s`,
+//!   `dst_k8s`). Addresses are reused as pods come and go, so each is kept
+//!   with when its pod started and when it stopped having it.
 //!
 //! In a pod with a service account token, ids lists the pods on its node
-//! (`spec.nodeName`), then watches them from that list's version, as
-//! `kubectl get pods --watch` does. Only `get`, `list` and `watch` on pods
-//! are needed: a pod's ReplicaSet is named for its Deployment, and the
-//! `pod-template-hash` label tells the two apart.
+//! (`spec.nodeName`) and every Service, then watches them from each list's
+//! version, as `kubectl get --watch` does. Only `get`, `list` and `watch` on
+//! pods and Services are needed: a pod's ReplicaSet is named for its
+//! Deployment, and the `pod-template-hash` label tells the two apart.
 
 use crate::connections::Enricher;
 use anyhow::{bail, Context};
 use ids_core::config::{KubernetesConfig, Toggle};
-use ids_core::{Alert, K8sPod};
+use ids_core::{Alert, K8sEndpoint, K8sPod};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::BufRead;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -26,6 +32,11 @@ const ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 const KEEP_DELETED: Duration = Duration::from_secs(600);
 /// A node runs 110 pods by default; this is far more.
 const MAX_PODS: usize = 10_000;
+/// Kubernetes is tested with 10,000 Services in a cluster.
+const MAX_SERVICES: usize = 50_000;
+/// An address fits a pod or Service from this long before the time the API
+/// gives for its start: a Service's comes from the API server's clock.
+const START_SLACK: SignedDuration = SignedDuration::from_secs(5);
 /// The longest line of a watch (one pod) and the largest page of a list.
 const MAX_LINE: usize = 4 << 20;
 const MAX_PAGE: u64 = 64 << 20;
@@ -40,13 +51,53 @@ struct Pod {
     node: Option<String>,
     /// Container names by their id's first 12 characters.
     containers: HashMap<String, String>,
+    /// Its addresses (none on the node's network), from when it started
+    /// until it ended: finished, or deleted.
+    ips: Vec<IpAddr>,
+    started: Timestamp,
+    ended: Option<Timestamp>,
     deleted: Option<Instant>,
 }
 
-/// The pods on this node, by UID.
+#[derive(Debug, Clone, PartialEq)]
+struct Service {
+    namespace: String,
+    name: String,
+    /// Its cluster IPs, from when it was made until it was deleted.
+    ips: Vec<IpAddr>,
+    started: Timestamp,
+    ended: Option<Timestamp>,
+    deleted: Option<Instant>,
+}
+
+/// What ids watches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resource {
+    /// On this node.
+    Pods,
+    /// In the cluster.
+    Services,
+}
+
+impl std::fmt::Display for Resource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Resource::Pods => "pods",
+            Resource::Services => "services",
+        })
+    }
+}
+
+/// The pods on this node and the cluster's Services, by UID.
 #[derive(Debug, Default)]
 pub struct PodTable {
     pods: HashMap<String, Pod>,
+    services: HashMap<String, Service>,
+}
+
+/// Whether an address held from `started` until `ended` was held at `at`.
+fn held(started: Timestamp, ended: Option<Timestamp>, at: Timestamp) -> bool {
+    started - START_SLACK <= at && ended.is_none_or(|e| at <= e)
 }
 
 impl PodTable {
@@ -63,6 +114,31 @@ impl PodTable {
         })
     }
 
+    /// The pod or Service that had address `ip` at `at`: of two, the later
+    /// to start, as an address is given out again only once it is free.
+    pub fn lookup_addr(&self, ip: IpAddr, at: Timestamp) -> Option<K8sEndpoint> {
+        let pod = self
+            .pods
+            .values()
+            .filter(|p| p.ips.contains(&ip) && held(p.started, p.ended, at))
+            .max_by_key(|p| p.started);
+        if let Some(p) = pod {
+            return Some(K8sEndpoint {
+                namespace: p.namespace.clone(),
+                pod: Some(p.name.clone()),
+                service: None,
+                workload: p.workload.clone(),
+                node: p.node.clone(),
+            });
+        }
+        let s = self
+            .services
+            .values()
+            .filter(|s| s.ips.contains(&ip) && held(s.started, s.ended, at))
+            .max_by_key(|s| s.started)?;
+        Some(K8sEndpoint { namespace: s.namespace.clone(), service: Some(s.name.clone()), ..Default::default() })
+    }
+
     pub fn len(&self) -> usize {
         self.pods.len()
     }
@@ -71,57 +147,150 @@ impl PodTable {
         self.pods.is_empty()
     }
 
-    /// A watch event: `ADDED`, `MODIFIED` or `DELETED`.
+    /// A pod's watch event: `ADDED`, `MODIFIED` or `DELETED`.
+    #[cfg(test)]
     pub(crate) fn apply(&mut self, kind: &str, object: &Value) {
-        let Some((uid, mut pod)) = parse_pod(object) else { return };
-        match kind {
-            "ADDED" | "MODIFIED" => {
-                // Container ids stay known after their containers exit.
+        self.apply_to(Resource::Pods, kind, object, Timestamp::now());
+    }
+
+    fn apply_to(&mut self, what: Resource, kind: &str, object: &Value, now: Timestamp) {
+        if !matches!(kind, "ADDED" | "MODIFIED" | "DELETED") {
+            return;
+        }
+        let deleted = (kind == "DELETED").then(Instant::now);
+        match what {
+            Resource::Pods => {
+                let Some((uid, mut pod)) = parse_pod(object, now) else { return };
                 if let Some(old) = self.pods.get(&uid) {
+                    // Container ids stay known after their containers exit,
+                    // and addresses after the status stops giving them.
                     for (id, name) in &old.containers {
                         pod.containers.entry(id.clone()).or_insert_with(|| name.clone());
                     }
+                    for ip in &old.ips {
+                        if !pod.ips.contains(ip) {
+                            pod.ips.push(*ip);
+                        }
+                    }
+                    pod.started = pod.started.min(old.started);
+                    pod.ended = old.ended.or(pod.ended);
+                }
+                if deleted.is_some() {
+                    pod.ended.get_or_insert(now);
+                    pod.deleted = deleted;
                 }
                 self.pods.insert(uid, pod);
             }
-            "DELETED" => {
-                pod.deleted = Some(Instant::now());
-                self.pods.insert(uid, pod);
+            Resource::Services => {
+                let Some((uid, mut svc)) = parse_service(object, now) else { return };
+                if let Some(old) = self.services.get(&uid) {
+                    svc.started = svc.started.min(old.started);
+                }
+                if deleted.is_some() {
+                    svc.ended = Some(now);
+                    svc.deleted = deleted;
+                }
+                self.services.insert(uid, svc);
             }
-            _ => {}
         }
         self.sweep();
     }
 
-    /// A full list: pods not in it are gone.
-    fn replace(&mut self, items: &[Value]) {
-        let now = Instant::now();
-        for p in self.pods.values_mut() {
-            p.deleted.get_or_insert(now);
+    /// A full list: those not in it are gone.
+    fn replace(&mut self, what: Resource, items: &[Value]) {
+        let (now, at) = (Instant::now(), Timestamp::now());
+        match what {
+            Resource::Pods => self.pods.values_mut().for_each(|p| {
+                p.deleted.get_or_insert(now);
+                p.ended.get_or_insert(at);
+            }),
+            Resource::Services => self.services.values_mut().for_each(|s| {
+                s.deleted.get_or_insert(now);
+                s.ended.get_or_insert(at);
+            }),
         }
         for item in items {
-            self.apply("ADDED", item);
+            // Listed again: not deleted after all, as when a watch was down.
+            let uid = item.pointer("/metadata/uid").and_then(Value::as_str).unwrap_or("");
+            match what {
+                Resource::Pods => {
+                    if let Some(p) = self.pods.get_mut(uid) {
+                        (p.deleted, p.ended) = (None, None);
+                    }
+                }
+                Resource::Services => {
+                    if let Some(s) = self.services.get_mut(uid) {
+                        (s.deleted, s.ended) = (None, None);
+                    }
+                }
+            }
+            self.apply_to(what, "ADDED", item, at);
         }
     }
 
-    /// Forgets pods deleted long ago, and the oldest deleted beyond the limit.
+    /// Forgets what was deleted long ago, and the oldest deleted beyond the
+    /// limits.
     fn sweep(&mut self) {
-        self.pods.retain(|_, p| p.deleted.is_none_or(|t| t.elapsed() < KEEP_DELETED));
-        if self.pods.len() > MAX_PODS {
-            let mut gone: Vec<(Instant, String)> =
-                self.pods.iter().filter_map(|(uid, p)| Some((p.deleted?, uid.clone()))).collect();
-            gone.sort();
-            for (_, uid) in gone.into_iter().take(self.pods.len() - MAX_PODS) {
-                self.pods.remove(&uid);
+        fn trim<T>(map: &mut HashMap<String, T>, deleted: impl Fn(&T) -> Option<Instant>, max: usize) {
+            map.retain(|_, v| deleted(v).is_none_or(|t| t.elapsed() < KEEP_DELETED));
+            if map.len() > max {
+                let mut gone: Vec<(Instant, String)> =
+                    map.iter().filter_map(|(uid, v)| Some((deleted(v)?, uid.clone()))).collect();
+                gone.sort();
+                for (_, uid) in gone.into_iter().take(map.len() - max) {
+                    map.remove(&uid);
+                }
             }
         }
+        trim(&mut self.pods, |p| p.deleted, MAX_PODS);
+        trim(&mut self.services, |s| s.deleted, MAX_SERVICES);
     }
 }
 
-/// A pod's UID and names, from the API's JSON.
-fn parse_pod(v: &Value) -> Option<(String, Pod)> {
+fn text(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn time(v: Option<&Value>) -> Option<Timestamp> {
+    v?.as_str()?.parse().ok()
+}
+
+/// Addresses, from `[{"ip": …}]` (`podIPs`), else a single one.
+fn addresses(list: Option<&Value>, one: Option<&Value>) -> Vec<IpAddr> {
+    let mut ips: Vec<IpAddr> = list
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.get("ip").or(Some(v))?.as_str()?.parse().ok())
+        .collect();
+    if let Some(ip) = one.and_then(Value::as_str).and_then(|s| s.parse().ok()) {
+        if !ips.contains(&ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
+/// A Service's UID, name and cluster IPs, from the API's JSON.
+fn parse_service(v: &Value, now: Timestamp) -> Option<(String, Service)> {
     let meta = v.get("metadata")?;
-    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let spec = v.get("spec");
+    // `None` for a headless Service, which has no address of its own.
+    let ips = addresses(spec.and_then(|s| s.get("clusterIPs")), spec.and_then(|s| s.get("clusterIP")));
+    let svc = Service {
+        namespace: text(meta, "namespace")?,
+        name: text(meta, "name")?,
+        ips,
+        started: time(meta.get("creationTimestamp")).unwrap_or(now),
+        ended: None,
+        deleted: None,
+    };
+    Some((text(meta, "uid")?, svc))
+}
+
+/// A pod's UID and names, from the API's JSON.
+fn parse_pod(v: &Value, now: Timestamp) -> Option<(String, Pod)> {
+    let meta = v.get("metadata")?;
     let uid = text(meta, "uid")?;
     let labels = meta.get("labels");
     let hash = labels.and_then(|l| l.get("pod-template-hash")).and_then(Value::as_str);
@@ -150,12 +319,25 @@ fn parse_pod(v: &Value) -> Option<(String, Pod)> {
             Some((id.get(..12)?.to_string(), text(c, "name")?))
         })
         .collect();
+    let spec = v.get("spec");
+    // On the node's network, its address is the node's.
+    let host_network = spec.and_then(|s| s.get("hostNetwork")).and_then(Value::as_bool) == Some(true);
+    let ips = if host_network {
+        Vec::new()
+    } else {
+        addresses(status.and_then(|s| s.get("podIPs")), status.and_then(|s| s.get("podIP")))
+    };
+    // A finished pod's address is given back, though the pod stays.
+    let phase = status.and_then(|s| s.get("phase")).and_then(Value::as_str);
     let pod = Pod {
         namespace: text(meta, "namespace")?,
         name: text(meta, "name")?,
         workload,
-        node: v.get("spec").and_then(|s| text(s, "nodeName")),
+        node: spec.and_then(|s| text(s, "nodeName")),
         containers,
+        ips,
+        started: time(status.and_then(|s| s.get("startTime"))).or(time(meta.get("creationTimestamp"))).unwrap_or(now),
+        ended: matches!(phase, Some("Succeeded" | "Failed")).then_some(now),
         deleted: None,
     };
     Some((uid, pod))
@@ -174,15 +356,52 @@ pub fn namer(cfg: &KubernetesConfig) -> anyhow::Result<Option<Enricher>> {
     }
     #[cfg(unix)]
     if let (Some(path), false) = (&cfg.socket, cfg.enabled == Toggle::Off) {
-        let mut ask = crate::pod_socket::AskHost::new(path.clone());
+        let ask = std::cell::RefCell::new(crate::pod_socket::AskHost::new(path.clone()));
         return Ok(Some(Box::new(move |a: &mut Alert| {
-            let Some(p) = a.process.as_mut() else { return };
-            if let (Some(uid), None) = (p.pod_uid.as_deref(), &p.k8s) {
-                p.k8s = ask.lookup(uid, p.container.as_deref());
-            }
+            name_alert(
+                a,
+                |uid, container| ask.borrow_mut().lookup(uid, container),
+                |ip, at| ask.borrow_mut().lookup_addr(ip, at),
+            )
         })));
     }
     Ok(None)
+}
+
+/// Names what `alert` is about, where not named yet: the pod of its
+/// process, by `pod`, and the pods or Services of its addresses at its time,
+/// by `addr`.
+fn name_alert(
+    alert: &mut Alert,
+    mut pod: impl FnMut(&str, Option<&str>) -> Option<K8sPod>,
+    mut addr: impl FnMut(IpAddr, Timestamp) -> Option<K8sEndpoint>,
+) {
+    if let Some(p) = alert.process.as_mut() {
+        if let (Some(uid), None) = (p.pod_uid.as_deref(), &p.k8s) {
+            p.k8s = pod(uid, p.container.as_deref());
+        }
+    }
+    // The end the process's connection was made from is its pod's: known
+    // from the connection itself, before the API has the pod's address.
+    let own = alert.process.as_ref().and_then(|p| {
+        let k = p.k8s.as_ref()?;
+        let endpoint = K8sEndpoint {
+            namespace: k.namespace.clone(),
+            pod: Some(k.pod.clone()),
+            service: None,
+            workload: k.workload.clone(),
+            node: k.node.clone(),
+        };
+        Some((p.local_ip?, endpoint))
+    });
+    let at = alert.timestamp;
+    for (ip, k8s) in [(alert.src_ip, &mut alert.src_k8s), (alert.dst_ip, &mut alert.dst_k8s)] {
+        let Some(ip) = ip.filter(|_| k8s.is_none()) else { continue };
+        *k8s = match &own {
+            Some((local, endpoint)) if *local == ip => Some(endpoint.clone()),
+            _ => addr(ip, at),
+        };
+    }
 }
 
 /// The pod table, kept up to date from the API on a thread of its own.
@@ -207,21 +426,22 @@ impl PodNames {
             }
             Err(e) => return Err(e.context("kubernetes.enabled = true")),
         };
-        tracing::info!("naming pods on node {} from the Kubernetes API at {}", api.node, api.base);
+        tracing::info!("naming pods on node {} and Services from the Kubernetes API at {}", api.node, api.base);
         let names = PodNames { table: Default::default(), stop: Arc::new(AtomicBool::new(false)) };
-        let (table, stop) = (names.table.clone(), names.stop.clone());
-        // Not joined: a watch may wait minutes for its next line.
-        std::thread::Builder::new().name("ids-k8s".into()).spawn(move || api.run(&table, &stop))?;
+        let api = Arc::new(api);
+        for what in [Resource::Pods, Resource::Services] {
+            let (api, table, stop) = (api.clone(), names.table.clone(), names.stop.clone());
+            // Not joined: a watch may wait minutes for its next line.
+            std::thread::Builder::new().name(format!("ids-k8s-{what}")).spawn(move || api.run(what, &table, &stop))?;
+        }
         Ok(Some(names))
     }
 
-    /// Adds the pod's names to an alert about a process in a pod.
+    /// Adds names to an alert: its process's pod, and its addresses' pods or
+    /// Services.
     pub fn name(&self, alert: &mut Alert) {
-        let Some(p) = alert.process.as_mut() else { return };
-        let Some(uid) = p.pod_uid.as_deref() else { return };
-        if p.k8s.is_none() {
-            p.k8s = self.table.read().unwrap_or_else(|e| e.into_inner()).lookup(uid, p.container.as_deref());
-        }
+        let t = self.table.read().unwrap_or_else(|e| e.into_inner());
+        name_alert(alert, |uid, c| t.lookup(uid, c), |ip, at| t.lookup_addr(ip, at));
     }
 
     pub fn enricher(&self) -> Enricher {
@@ -298,12 +518,12 @@ impl Api {
 
     /// Lists, then watches, until stopped; after an error, again with
     /// back-off.
-    fn run(self, table: &RwLock<PodTable>, stop: &AtomicBool) {
+    fn run(&self, what: Resource, table: &RwLock<PodTable>, stop: &AtomicBool) {
         let mut wait = Duration::from_secs(1);
         let mut failing = false;
         while !stop.load(Ordering::Relaxed) {
-            let result = self.list(table).and_then(|mut version| loop {
-                match self.watch(&version, table, stop)? {
+            let result = self.list(what, table).and_then(|mut version| loop {
+                match self.watch(what, &version, table, stop)? {
                     (Ended::Done, v) if !stop.load(Ordering::Relaxed) => version = v,
                     (Ended::Done, _) => return Ok(()),
                     (Ended::Expired, _) => return Ok(()),
@@ -316,10 +536,10 @@ impl Api {
                 }
                 Err(e) => {
                     if !failing {
-                        tracing::warn!("watching pods: {e:#}; trying again");
+                        tracing::warn!("watching {what}: {e:#}; trying again");
                         failing = true;
                     } else {
-                        tracing::debug!("watching pods: {e:#}");
+                        tracing::debug!("watching {what}: {e:#}");
                     }
                     std::thread::sleep(wait);
                     wait = (wait * 2).min(Duration::from_secs(30));
@@ -328,8 +548,13 @@ impl Api {
         }
     }
 
-    fn pods_url(&self, query: &str) -> String {
-        format!("{}/api/v1/pods?fieldSelector=spec.nodeName%3D{}&{query}", self.base, encode(&self.node))
+    fn url(&self, what: Resource, query: &str) -> String {
+        match what {
+            Resource::Pods => {
+                format!("{}/api/v1/pods?fieldSelector=spec.nodeName%3D{}&{query}", self.base, encode(&self.node))
+            }
+            Resource::Services => format!("{}/api/v1/services?{query}", self.base),
+        }
     }
 
     fn get(&self, agent: &ureq::Agent, url: &str) -> anyhow::Result<ureq::http::Response<ureq::Body>> {
@@ -339,26 +564,26 @@ impl Api {
     }
 
     /// Replaces the table with a full list, and returns its version.
-    fn list(&self, table: &RwLock<PodTable>) -> anyhow::Result<String> {
+    fn list(&self, what: Resource, table: &RwLock<PodTable>) -> anyhow::Result<String> {
         let mut items = Vec::new();
         let mut cont = String::new();
         loop {
-            let url = self.pods_url(&format!("limit=500&continue={}", encode(&cont)));
+            let url = self.url(what, &format!("limit=500&continue={}", encode(&cont)));
             let mut resp = self.get(&self.agent, &url)?;
             let status = resp.status().as_u16();
             let body = resp.body_mut().with_config().limit(MAX_PAGE).read_to_string()?;
             if status != 200 {
-                bail!("listing pods: HTTP {status}: {}", body.chars().take(300).collect::<String>());
+                bail!("listing {what}: HTTP {status}: {}", body.chars().take(300).collect::<String>());
             }
-            let page: Value = serde_json::from_str(&body).context("listing pods")?;
+            let page: Value = serde_json::from_str(&body).with_context(|| format!("listing {what}"))?;
             items.extend(page.get("items").and_then(Value::as_array).cloned().unwrap_or_default());
             let meta = page.get("metadata");
             cont = meta.and_then(|m| m.get("continue")).and_then(Value::as_str).unwrap_or("").to_string();
             if cont.is_empty() {
                 let version = meta.and_then(|m| m.get("resourceVersion")).and_then(Value::as_str).unwrap_or("");
                 let mut t = table.write().unwrap_or_else(|e| e.into_inner());
-                t.replace(&items);
-                tracing::debug!("{} pods on this node", t.len());
+                t.replace(what, &items);
+                tracing::debug!("{} {what} listed", items.len());
                 return Ok(version.to_string());
             }
         }
@@ -366,16 +591,25 @@ impl Api {
 
     /// Watches from `version` until the server ends the watch: how it
     /// ended, and the version reached.
-    fn watch(&self, version: &str, table: &RwLock<PodTable>, stop: &AtomicBool) -> anyhow::Result<(Ended, String)> {
-        let url = self.pods_url(&format!(
-            "watch=1&allowWatchBookmarks=true&timeoutSeconds={WATCH_SECS}&resourceVersion={}",
-            encode(version)
-        ));
+    fn watch(
+        &self,
+        what: Resource,
+        version: &str,
+        table: &RwLock<PodTable>,
+        stop: &AtomicBool,
+    ) -> anyhow::Result<(Ended, String)> {
+        let url = self.url(
+            what,
+            &format!(
+                "watch=1&allowWatchBookmarks=true&timeoutSeconds={WATCH_SECS}&resourceVersion={}",
+                encode(version)
+            ),
+        );
         let resp = self.get(&self.watch_agent, &url)?;
         match resp.status().as_u16() {
             200 => {}
             410 => return Ok((Ended::Expired, version.to_string())),
-            s => bail!("watching pods: HTTP {s}"),
+            s => bail!("HTTP {s}"),
         }
         let reader = resp.into_body().into_with_config().limit(u64::MAX).reader();
         let mut lines = std::io::BufReader::new(reader);
@@ -398,13 +632,13 @@ impl Api {
                 if object.get("code").and_then(Value::as_u64) == Some(410) {
                     return Ok((Ended::Expired, version));
                 }
-                bail!("watching pods: {}", object.get("message").and_then(Value::as_str).unwrap_or("error"));
+                bail!("{}", object.get("message").and_then(Value::as_str).unwrap_or("error"));
             }
             if let Some(v) = object.pointer("/metadata/resourceVersion").and_then(Value::as_str) {
                 version = v.to_string();
             }
             if kind != "BOOKMARK" {
-                table.write().unwrap_or_else(|e| e.into_inner()).apply(kind, object);
+                table.write().unwrap_or_else(|e| e.into_inner()).apply_to(what, kind, object, Timestamp::now());
             }
         }
         Ok((Ended::Done, version))
@@ -503,7 +737,7 @@ mod tests {
         assert!(t.lookup("u1", None).is_none());
         // A relist marks pods it lacks as deleted, and keeps those it has.
         t.apply("ADDED", &pod("u2", "b", None, None, &[]));
-        t.replace(&[pod("u3", "c", None, None, &[])]);
+        t.replace(Resource::Pods, &[pod("u3", "c", None, None, &[])]);
         assert!(t.pods["u2"].deleted.is_some() && t.pods["u3"].deleted.is_none());
     }
 
@@ -528,6 +762,150 @@ mod tests {
         (names.enricher())(&mut a);
         let k = a.process.unwrap().k8s.unwrap();
         assert_eq!((k.namespace.as_str(), k.pod.as_str(), k.container.as_deref()), ("shop", "a", Some("app")));
+    }
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    /// A pod with an address, started at `start`, in `phase`.
+    fn addressed(uid: &str, name: &str, addr: &str, start: &str, phase: &str) -> Value {
+        let mut p = pod(uid, name, Some(("ReplicaSet", "web-5f6d7")), Some("5f6d7"), &[]);
+        p["status"]["podIP"] = json!(addr);
+        p["status"]["podIPs"] = json!([{ "ip": addr }, { "ip": "fd00::7" }]);
+        p["status"]["startTime"] = json!(start);
+        p["status"]["phase"] = json!(phase);
+        p
+    }
+
+    #[test]
+    fn names_addresses_by_who_had_them_at_the_time() {
+        let mut t = PodTable::default();
+        let t0 = ts("2026-12-30T10:00:00Z");
+        t.apply_to(
+            Resource::Pods,
+            "ADDED",
+            &addressed("u1", "web-a", "10.244.1.7", "2026-12-30T10:00:00Z", "Running"),
+            t0,
+        );
+        fn at(t: &PodTable, s: &str) -> Option<String> {
+            t.lookup_addr(ip("10.244.1.7"), ts(s)).map(|k| k.pod.unwrap())
+        }
+        assert_eq!(at(&t, "2026-12-30T10:00:30Z").as_deref(), Some("web-a"));
+        let k = t.lookup_addr(ip("fd00::7"), ts("2026-12-30T10:00:30Z")).unwrap();
+        assert_eq!(
+            k,
+            K8sEndpoint {
+                namespace: "shop".into(),
+                pod: Some("web-a".into()),
+                service: None,
+                workload: Some("Deployment/web".into()),
+                node: Some("worker-3".into()),
+            }
+        );
+        // Before it started: no one.
+        assert_eq!(at(&t, "2026-12-30T09:59:00Z"), None);
+        // It finishes at 10:01, and its address goes to another pod at 10:02.
+        let t1 = ts("2026-12-30T10:01:00Z");
+        t.apply_to(
+            Resource::Pods,
+            "MODIFIED",
+            &addressed("u1", "web-a", "10.244.1.7", "2026-12-30T10:00:00Z", "Succeeded"),
+            t1,
+        );
+        t.apply_to(
+            Resource::Pods,
+            "ADDED",
+            &addressed("u2", "web-b", "10.244.1.7", "2026-12-30T10:02:00Z", "Running"),
+            t1,
+        );
+        assert_eq!(at(&t, "2026-12-30T10:00:59Z").as_deref(), Some("web-a"));
+        assert_eq!(at(&t, "2026-12-30T10:01:30Z"), None);
+        assert_eq!(at(&t, "2026-12-30T10:03:00Z").as_deref(), Some("web-b"));
+        // Deleted: the address is still named for the time it had it.
+        t.apply_to(
+            Resource::Pods,
+            "DELETED",
+            &addressed("u2", "web-b", "10.244.1.7", "2026-12-30T10:02:00Z", "Running"),
+            ts("2026-12-30T10:05:00Z"),
+        );
+        assert_eq!(at(&t, "2026-12-30T10:04:00Z").as_deref(), Some("web-b"));
+        assert_eq!(at(&t, "2026-12-30T10:06:00Z"), None);
+        // On the node's network: not named by its address, the node's.
+        let mut host = addressed("u3", "agent", "172.18.0.2", "2026-12-30T10:00:00Z", "Running");
+        host["spec"]["hostNetwork"] = json!(true);
+        t.apply_to(Resource::Pods, "ADDED", &host, t0);
+        assert_eq!(t.lookup_addr(ip("172.18.0.2"), ts("2026-12-30T10:00:30Z")), None);
+    }
+
+    #[test]
+    fn names_service_addresses() {
+        let mut t = PodTable::default();
+        let svc = |uid: &str, name: &str, ips: Value| {
+            json!({
+                "metadata": { "uid": uid, "name": name, "namespace": "pay", "creationTimestamp": "2026-12-30T09:00:00Z" },
+                "spec": { "clusterIP": ips[0], "clusterIPs": ips }
+            })
+        };
+        let t0 = ts("2026-12-30T10:00:00Z");
+        t.apply_to(Resource::Services, "ADDED", &svc("s1", "api", json!(["10.96.4.2", "fd00:96::2"])), t0);
+        t.apply_to(Resource::Services, "ADDED", &svc("s2", "db", json!(["None"])), t0);
+        let k = t.lookup_addr(ip("fd00:96::2"), t0).unwrap();
+        assert_eq!((k.namespace.as_str(), k.service.as_deref(), k.pod.as_deref()), ("pay", Some("api"), None));
+        assert_eq!(k.to_string(), "service pay/api");
+        assert!(t.lookup_addr(ip("10.96.4.2"), ts("2026-12-30T08:00:00Z")).is_none());
+        // Deleted at 10:00: named until then.
+        t.apply_to(Resource::Services, "DELETED", &svc("s1", "api", json!(["10.96.4.2"])), t0);
+        assert!(t.lookup_addr(ip("10.96.4.2"), ts("2026-12-30T09:59:00Z")).is_some());
+        assert!(t.lookup_addr(ip("10.96.4.2"), ts("2026-12-30T10:00:01Z")).is_none());
+        // A relist keeps what it lists, and ends the rest.
+        t.apply_to(Resource::Services, "ADDED", &svc("s3", "web", json!(["10.96.4.3"])), t0);
+        t.replace(Resource::Services, &[svc("s3", "web", json!(["10.96.4.3"]))]);
+        assert!(t.services["s3"].ended.is_none() && t.services["s3"].deleted.is_none());
+        assert_eq!(t.services.len(), 3);
+    }
+
+    #[test]
+    fn names_alerts_by_their_addresses() {
+        let names = PodNames { table: Default::default(), stop: Default::default() };
+        names.table.write().unwrap().apply_to(
+            Resource::Pods,
+            "ADDED",
+            &addressed("u1", "web-a", "10.244.1.7", "2026-12-30T10:00:00Z", "Running"),
+            ts("2026-12-30T10:00:00Z"),
+        );
+        let mut a = Alert::new(
+            ids_core::AlertSource::Network,
+            ids_core::DetectionKind::Signature,
+            ids_core::Severity::High,
+            "R",
+            "t",
+        );
+        a.timestamp = ts("2026-12-30T10:00:10Z");
+        a.src_ip = Some(ip("10.244.1.7"));
+        a.dst_ip = Some(ip("93.184.216.34"));
+        names.name(&mut a);
+        assert_eq!(a.src_k8s.unwrap().pod.as_deref(), Some("web-a"));
+        assert_eq!(a.dst_k8s, None);
+        // From a pod whose address the API has not given yet: named by the
+        // connection its process was matched to.
+        names.table.write().unwrap().apply("ADDED", &pod("u2", "new", None, None, &[]));
+        a.src_ip = Some(ip("10.244.1.8"));
+        a.src_k8s = None;
+        a.dst_k8s = None;
+        a.process = Some(ids_core::AlertProcess {
+            pod_uid: Some("u2".into()),
+            local_ip: Some(ip("10.244.1.8")),
+            ..Default::default()
+        });
+        names.name(&mut a);
+        assert_eq!(a.process.as_ref().unwrap().k8s.as_ref().unwrap().pod, "new");
+        assert_eq!(a.src_k8s.unwrap().pod.as_deref(), Some("new"));
+        assert_eq!(a.dst_k8s, None);
     }
 
     #[test]

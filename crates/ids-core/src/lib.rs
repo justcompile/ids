@@ -11,6 +11,6 @@ pub mod event;
 pub mod sink;
 pub mod util;
 
-pub use alert::{Alert, AlertProcess, AlertSource, DetectionKind, K8sPod, Severity};
+pub use alert::{Alert, AlertProcess, AlertSource, DetectionKind, K8sEndpoint, K8sPod, Severity};
 pub use config::Config;
 pub use event::{AuthOutcome, FileChangeKind, HostEvent, HostEventKind};

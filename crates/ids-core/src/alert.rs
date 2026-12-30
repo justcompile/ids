@@ -117,6 +117,11 @@ pub struct Alert {
     pub dst_ip: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_port: Option<u16>,
+    /// The pod or Service each address belonged to at the time, in Kubernetes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_k8s: Option<K8sEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_k8s: Option<K8sEndpoint>,
     /// The name the source looked up in DNS to reach `dst_ip`, when seen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dst_name: Option<String>,
@@ -146,6 +151,33 @@ pub struct K8sPod {
     pub workload: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+}
+
+/// What an address belonged to in Kubernetes at the alert's time: a pod, or
+/// a Service's cluster IP.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct K8sEndpoint {
+    pub namespace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// The pod's: `Deployment/checkout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<String>,
+    /// The pod's node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+}
+
+impl std::fmt::Display for K8sEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.pod, &self.service) {
+            (Some(p), _) => write!(f, "pod {}/{p}", self.namespace),
+            (None, Some(s)) => write!(f, "service {}/{s}", self.namespace),
+            (None, None) => write!(f, "namespace {}", self.namespace),
+        }
+    }
 }
 
 /// The process behind an alert.
@@ -179,6 +211,10 @@ pub struct AlertProcess {
     /// time, so it is likely rather than certain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub translated: bool,
+    /// The connection's local address, where the process was matched by
+    /// one: for naming that end of the alert. Not sent anywhere.
+    #[serde(skip)]
+    pub local_ip: Option<IpAddr>,
 }
 
 fn default_event_type() -> String {
@@ -209,6 +245,8 @@ impl Alert {
             dst_ip: None,
             dst_port: None,
             dst_name: None,
+            src_k8s: None,
+            dst_k8s: None,
             proto: None,
             tags: Vec::new(),
             process: None,
@@ -272,15 +310,23 @@ impl Alert {
             self.title,
             self.kind.as_str()
         );
-        match (self.src_ip, self.dst_ip) {
+        let named = |ip, port, k8s: &Option<K8sEndpoint>| match k8s {
+            Some(k) => format!("{} ({k})", fmt_endpoint(ip, port)),
+            None => fmt_endpoint(ip, port),
+        };
+        let (src, dst) = (
+            self.src_ip.map(|ip| named(ip, self.src_port, &self.src_k8s)),
+            self.dst_ip.map(|ip| named(ip, self.dst_port, &self.dst_k8s)),
+        );
+        match (src, dst) {
             (Some(src), Some(dst)) => {
-                s.push_str(&format!(" {} -> {}", fmt_endpoint(src, self.src_port), fmt_endpoint(dst, self.dst_port)));
+                s.push_str(&format!(" {src} -> {dst}"));
                 if let Some(name) = &self.dst_name {
                     s.push_str(&format!(" ({name})"));
                 }
             }
-            (Some(src), None) => s.push_str(&format!(" from {}", fmt_endpoint(src, self.src_port))),
-            (None, Some(dst)) => s.push_str(&format!(" to {}", fmt_endpoint(dst, self.dst_port))),
+            (Some(src), None) => s.push_str(&format!(" from {src}")),
+            (None, Some(dst)) => s.push_str(&format!(" to {dst}")),
             (None, None) => {}
         }
         if let Some(p) = &self.proto {
@@ -371,5 +417,19 @@ mod tests {
         assert!(a.summary().ends_with(" in pod shop/checkout-7d9c-x2f4q (container 3f2a1b2c3d4e)"), "{}", a.summary());
         a.process.as_mut().unwrap().k8s.as_mut().unwrap().container = Some("app".into());
         assert!(a.summary().ends_with(" in pod shop/checkout-7d9c-x2f4q (container app)"));
+        // The pod or Service behind each address.
+        a.src_k8s = Some(K8sEndpoint {
+            namespace: "shop".into(),
+            pod: Some("checkout-7d9c-x2f4q".into()),
+            ..Default::default()
+        });
+        a.dst_k8s = Some(K8sEndpoint { namespace: "pay".into(), service: Some("api".into()), ..Default::default() });
+        assert!(
+            a.summary().contains("10.0.0.1:1234 (pod shop/checkout-7d9c-x2f4q) -> 10.0.0.2:80 (service pay/api)"),
+            "{}",
+            a.summary()
+        );
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(json["dst_k8s"], serde_json::json!({ "namespace": "pay", "service": "api" }));
     }
 }

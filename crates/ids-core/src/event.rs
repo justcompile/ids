@@ -210,6 +210,7 @@ impl HostEvent {
                     k8s: None,
                     cgroup: cgroup.clone(),
                     translated: false,
+                    local_ip: None,
                 })
             }
             _ => None,

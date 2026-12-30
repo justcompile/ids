@@ -5,7 +5,9 @@
 #     container and the pod that made the connection;
 #   - a host alert (a program run from /tmp), naming its container and pod.
 # Both must name the pod as the Kubernetes API does (default/ids-probe): the
-# host container from the API, the network container by asking it.
+# host container from the API, the network container by asking it. The
+# network alert must also name its addresses: the probe pod, and the
+# collector's Service or pod.
 #
 # Usage: make image kind-test, or deploy/kind/test.sh. Environment:
 #   IMAGE      the image to load (default localhost/ids:dev)
@@ -135,14 +137,14 @@ echo "probe container: $container, pod: $pod"
 log "checking the collector's alerts"
 check='
 import json, sys
-want, pod, node = sys.argv[1], sys.argv[2], sys.argv[3]
+want, pod, node, ns, collector = sys.argv[1:6]
 alerts = json.load(sys.stdin)["alerts"]
 def show(a):
     p = a.get("process") or {}
     k = p.get("k8s") or {}
-    return "%s %s (sensor %s, process %s, container %s, pod %s, k8s %s/%s container %s)" % (
+    return "%s %s (sensor %s, process %s, container %s, pod %s, k8s %s/%s container %s, src %s, dst %s)" % (
         a["rule_id"], a["title"], a["sensor"], p.get("name"), p.get("container"), p.get("pod_uid"),
-        k.get("namespace"), k.get("pod"), k.get("container"))
+        k.get("namespace"), k.get("pod"), k.get("container"), a.get("src_k8s"), a.get("dst_k8s"))
 for a in alerts:
     print("  " + show(a))
 def placed(a):
@@ -154,14 +156,21 @@ def named(a):
     k = a["process"].get("k8s") or {}
     return k.get("namespace") == "default" and k.get("pod") == "ids-probe" and k.get("node") == node
 host_named = [a for a in host if named(a)]
-net_named = [a for a in net if named(a)]
+# The addresses: the probe pod, and the collector (its Service, or its pod
+# where seen after the Service address was translated).
+def addressed(a):
+    s, d = a.get("src_k8s") or {}, a.get("dst_k8s") or {}
+    to_collector = d.get("namespace") == ns and (
+        d.get("service") == collector or (d.get("workload") or "") == "Deployment/" + collector)
+    return s.get("namespace") == "default" and s.get("pod") == "ids-probe" and to_collector
+net_named = [a for a in net if named(a) and addressed(a)]
 print("naming the probe container and pod: network alert", bool(net), "| host alert", bool(host),
       "| naming default/ids-probe: network alert", bool(net_named), "| host alert", bool(host_named))
 ok = bool(net_named) and bool(host_named)
 sys.exit(0 if ok else 1)
 '
 for _ in $(seq 30); do
-    if api "/api/alerts?limit=100" | py "$check" "$container" "$pod" "$node" >"$work/result"; then
+    if api "/api/alerts?limit=100" | py "$check" "$container" "$pod" "$node" "$NS" "$RELEASE-collector" >"$work/result"; then
         cat "$work/result"
         log "ok"
         exit 0
