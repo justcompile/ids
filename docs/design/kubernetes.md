@@ -184,8 +184,17 @@ A `k8s` object goes on each endpoint and on the process:
                       "container": "app", "workload": "Deployment/checkout",
                       "node": "worker-3" } },
 "src_k8s": { "namespace": "shop", "pod": "checkout-7d9c-x2f4q", "workload": "Deployment/checkout" },
-"dst_k8s": { "service": "payments/payments-api" }
+"dst_k8s": { "namespace": "payments", "service": "payments-api" }
 ```
+
+An address is named by the pod or Service that had it at the alert's time.
+The pod watch keeps each pod's addresses from its `startTime` until it
+finishes or is deleted, and a Service watch does the same for cluster IPs.
+A pod on the node's network is not named by address, since its address is
+the node's. The address a connection was made from is known before the
+API has it: a pod that connects the moment it starts would otherwise go
+unnamed. So the end of a network alert that the process's connection was
+made from is named after that process's pod.
 
 **Labels.** Rules and suppressions can match the new fields. For
 example, `src_k8s.namespace: kube-system` lets known system traffic be
@@ -335,7 +344,9 @@ The complications:
      bridged, but each is still one interface per pod on the node. CI runs
      both CNIs. **Phase 2 is done.**
 3. **Addresses to pods, Services, suppressions and baselines.**
-   - The `src_k8s` and `dst_k8s` fields, matched by time.
+   - The `src_k8s` and `dst_k8s` fields, matched by time: done for pods
+     on the agent's node and Services (the `host` container also watches
+     Services; the `network` container asks it).
    - Rules and suppressions on them.
    - Collector-side naming of pods on other nodes.
    - Anomaly baselines per workload, with first-seen destinations.

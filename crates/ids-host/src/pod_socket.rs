@@ -4,15 +4,20 @@
 //! parses what arrives from the network and has none.
 //!
 //! One JSON object per line each way, on a connection kept open:
-//! `{"pod_uid": "…", "container": "3f2a1b2c3d4e"}` is answered with the
-//! pod's names (`K8sPod`) or `null`.
+//! - `{"pod_uid": "…", "container": "3f2a1b2c3d4e"}` is answered with the
+//!   pod's names (`K8sPod`) or `null`;
+//! - `{"addr": "10.244.1.7", "at": "2026-12-30T10:00:00Z"}` with the pod or
+//!   Service that had the address then (`K8sEndpoint`) or `null`.
 
 use crate::kubernetes::PodTable;
 use anyhow::{bail, Context};
-use ids_core::K8sPod;
+use ids_core::{K8sEndpoint, K8sPod};
+use jiff::Timestamp;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::IpAddr;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -32,13 +37,22 @@ const TIMEOUT: Duration = Duration::from_millis(200);
 /// its container not known yet) briefly.
 const KEEP_NAMED: Duration = Duration::from_secs(600);
 const KEEP_UNKNOWN: Duration = Duration::from_secs(2);
+/// Answers about addresses, which pass from pod to pod, are kept briefly.
+const KEEP_ADDR: Duration = Duration::from_secs(2);
 const MAX_CACHED: usize = 10_000;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
-    pod_uid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pod_uid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addr: Option<IpAddr>,
+    /// RFC 3339; default now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    at: Option<String>,
 }
 
 /// Answers on `path` from `table`, on threads of their own.
@@ -91,7 +105,19 @@ fn answer(stream: UnixStream, table: &RwLock<PodTable>) -> anyhow::Result<()> {
             bail!("a request over {MAX_REQUEST} bytes");
         }
         let req: Request = serde_json::from_slice(&line).context("a request that is not one")?;
-        let names = table.read().unwrap_or_else(|e| e.into_inner()).lookup(&req.pod_uid, req.container.as_deref());
+        let t = table.read().unwrap_or_else(|e| e.into_inner());
+        let names = match (&req.pod_uid, req.addr) {
+            (Some(uid), None) => serde_json::to_value(t.lookup(uid, req.container.as_deref()))?,
+            (None, Some(ip)) => {
+                let at = match &req.at {
+                    Some(at) => at.parse().context("a request's time")?,
+                    None => Timestamp::now(),
+                };
+                serde_json::to_value(t.lookup_addr(ip, at))?
+            }
+            _ => bail!("a request for neither a pod nor an address"),
+        };
+        drop(t);
         let mut reply = serde_json::to_vec(&names)?;
         reply.push(b'\n');
         out.write_all(&reply)?;
@@ -107,6 +133,7 @@ pub(crate) struct AskHost {
     answered: bool,
     warned: bool,
     cache: HashMap<(String, Option<String>), Cached>,
+    addrs: HashMap<IpAddr, (Instant, Option<K8sEndpoint>)>,
 }
 
 /// An answer, when it came, and how long it is kept.
@@ -114,7 +141,31 @@ type Cached = (Instant, Duration, Option<K8sPod>);
 
 impl AskHost {
     pub(crate) fn new(path: PathBuf) -> AskHost {
-        AskHost { path, conn: None, last_try: None, answered: false, warned: false, cache: HashMap::new() }
+        AskHost {
+            path,
+            conn: None,
+            last_try: None,
+            answered: false,
+            warned: false,
+            cache: HashMap::new(),
+            addrs: HashMap::new(),
+        }
+    }
+
+    /// The pod or Service that had address `ip` at `at`.
+    pub(crate) fn lookup_addr(&mut self, ip: IpAddr, at: Timestamp) -> Option<K8sEndpoint> {
+        if let Some((asked, names)) = self.addrs.get(&ip) {
+            if asked.elapsed() < KEEP_ADDR {
+                return names.clone();
+            }
+        }
+        let req = Request { addr: Some(ip), at: Some(at.to_string()), ..Default::default() };
+        let names: Option<K8sEndpoint> = self.call(&req)?;
+        if self.addrs.len() >= MAX_CACHED {
+            self.addrs.clear();
+        }
+        self.addrs.insert(ip, (Instant::now(), names.clone()));
+        names
     }
 
     /// The names for a process in pod `uid`, in container `container`.
@@ -125,19 +176,27 @@ impl AskHost {
                 return names.clone();
             }
         }
-        match self.ask(uid, container) {
+        let req =
+            Request { pod_uid: Some(uid.to_string()), container: container.map(str::to_string), ..Default::default() };
+        let names: Option<K8sPod> = self.call(&req)?;
+        let complete = names.as_ref().is_some_and(|n| n.container.is_some() || container.is_none());
+        if self.cache.len() >= MAX_CACHED {
+            self.cache.clear();
+        }
+        self.cache.insert(key, (Instant::now(), if complete { KEEP_NAMED } else { KEEP_UNKNOWN }, names.clone()));
+        names
+    }
+
+    /// The answer to `req`: `None` if there was none, `Some(None)` if it
+    /// was `null`.
+    fn call<T: DeserializeOwned>(&mut self, req: &Request) -> Option<Option<T>> {
+        match self.ask(req) {
             Ok(names) => {
                 if !self.answered {
                     tracing::info!("naming pods by asking {}", self.path.display());
                     self.answered = true;
                 }
-                let complete = names.as_ref().is_some_and(|n| n.container.is_some() || container.is_none());
-                if self.cache.len() >= MAX_CACHED {
-                    self.cache.clear();
-                }
-                self.cache
-                    .insert(key, (Instant::now(), if complete { KEEP_NAMED } else { KEEP_UNKNOWN }, names.clone()));
-                names
+                Some(names)
             }
             Err(e) => {
                 self.conn = None;
@@ -152,7 +211,7 @@ impl AskHost {
         }
     }
 
-    fn ask(&mut self, uid: &str, container: Option<&str>) -> anyhow::Result<Option<K8sPod>> {
+    fn ask<T: DeserializeOwned>(&mut self, req: &Request) -> anyhow::Result<Option<T>> {
         if self.conn.is_none() {
             // Not more than once a second while the other side is away.
             if self.last_try.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
@@ -165,8 +224,7 @@ impl AskHost {
             self.conn = Some((stream.try_clone()?, BufReader::new(stream)));
         }
         let Some((out, lines)) = self.conn.as_mut() else { bail!("not connected") };
-        let mut req =
-            serde_json::to_vec(&Request { pod_uid: uid.to_string(), container: container.map(str::to_string) })?;
+        let mut req = serde_json::to_vec(req)?;
         req.push(b'\n');
         out.write_all(&req)?;
         let mut line = Vec::new();
@@ -212,6 +270,18 @@ mod tests {
         assert_eq!(ask.lookup("u2", None), None, "cached");
         ask.cache.clear();
         assert_eq!(ask.lookup("u2", None).map(|k| k.pod), Some("b".into()));
+        // Addresses, at a time.
+        t.write().unwrap().apply(
+            "ADDED",
+            &json!({
+                "metadata": { "uid": "u3", "name": "c", "namespace": "shop" },
+                "status": { "podIP": "10.244.1.9", "startTime": "2026-12-30T10:00:00Z" }
+            }),
+        );
+        let addr = "10.244.1.9".parse().unwrap();
+        assert_eq!(ask.lookup_addr(addr, Timestamp::now()).and_then(|k| k.pod), Some("c".into()));
+        ask.addrs.clear();
+        assert_eq!(ask.lookup_addr(addr, "2026-12-30T09:00:00Z".parse().unwrap()), None);
         // A second run replaces the socket the first left.
         serve(t, &path).unwrap();
     }
@@ -221,7 +291,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pods.sock");
         serve(table(), &path).unwrap();
-        for bad in [vec![b'x'; 2000], b"not json\n".to_vec()] {
+        for bad in [
+            vec![b'x'; 2000],
+            b"not json\n".to_vec(),
+            b"{}\n".to_vec(),
+            b"{\"addr\": \"10.0.0.1\", \"at\": \"yesterday\"}\n".to_vec(),
+        ] {
             let mut s = UnixStream::connect(&path).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             s.write_all(&bad).unwrap();

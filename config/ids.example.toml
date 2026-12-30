@@ -179,10 +179,11 @@ alert_every_secs = 3600       # one alert per host and indicator per hour
 # ----------------------------------------------------------------- kubernetes
 
 [kubernetes]
-# Name the pods processes run in (namespace, pod, workload, container), from
-# the Kubernetes API: "auto" when running in a pod with a service account
-# token, as the chart's agent does; true fails without one. Needs get, list
-# and watch on pods.
+# Name the pods processes run in (namespace, pod, workload, container), and
+# the pods and Services behind addresses, from the Kubernetes API: "auto"
+# when running in a pod with a service account token, as the chart's agent
+# does; true fails without one. Needs get, list and watch on pods and
+# services.
 enabled = "auto"
 # This node's name; default $NODE_NAME.
 # node = "worker-3"

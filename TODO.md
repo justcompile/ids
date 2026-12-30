@@ -124,6 +124,6 @@ The collector's list of remote sensors is capped at 1024, dropping the one heard
 
 ## 6. Platform support
 
-- [ ] **Kubernetes** (L). An agent DaemonSet alongside any CNI, pod identity from cgroups and the API on alerts and records, a Helm chart, and Cilium's Hubble as an input. Design and phases: [docs/design/kubernetes.md](docs/design/kubernetes.md). Phases 1 (pod identity) and 2 (the image, the chart and `make kind-test` on kindnet and Calico in CI) are done; phase 3 (addresses to pods, Kubernetes fields in rules and suppressions, per-workload baselines) is next.
+- [ ] **Kubernetes** (L). An agent DaemonSet alongside any CNI, pod identity from cgroups and the API on alerts and records, a Helm chart, and Cilium's Hubble as an input. Design and phases: [docs/design/kubernetes.md](docs/design/kubernetes.md). Phases 1 (pod identity) and 2 (the image, the chart and `make kind-test` on kindnet and Calico in CI) are done; phase 3 is under way: addresses are named (`src_k8s`, `dst_k8s`) for the agent's node's pods and Services; left are pods on other nodes (from the collector), Kubernetes fields in rules and suppressions, and per-workload baselines.
 - [ ] **Windows host agent** (L). Event Log (4625/4624 logons, 4688 process creation), registry Run keys as persistence paths, Npcap for capture.
 - [ ] **IPv6 coverage review** (S). Decoding and rules handle IPv6; check the behaviour detectors and synth scenarios exercise it too.

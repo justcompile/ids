@@ -1,6 +1,7 @@
 {{- if and .Values.agent.host.enabled .Values.agent.podNames }}
-# The agent's host container reads the pods on its node, to name them in
-# alerts: get, list and watch on pods, and nothing else.
+# The agent's host container reads the pods on its node and the cluster's
+# Services, to name them in alerts: get, list and watch on those, and
+# nothing else.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -17,7 +18,7 @@ metadata:
     {{- include "ids.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
-    resources: [pods]
+    resources: [pods, services]
     verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
