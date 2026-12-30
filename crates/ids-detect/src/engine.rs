@@ -203,6 +203,19 @@ impl Engine {
         self.thresholds.retain_rules(|id| new.get(id).is_some_and(|t| old.get(id) == Some(t)));
     }
 
+    /// Whether an alert, now named in Kubernetes, is silenced by an entry
+    /// with names; counted as suppressed, not as an alert, if so. (Its
+    /// detector's count in `alerts_by_detector` keeps it.) The other entries
+    /// were checked as it was raised.
+    pub fn suppressed_once_named(&mut self, a: &Alert) -> bool {
+        let silenced = self.suppress.matches_named(a);
+        if silenced {
+            self.stats.suppressed += 1;
+            self.stats.alerts = self.stats.alerts.saturating_sub(1);
+        }
+        silenced
+    }
+
     /// Swaps in a new suppression list, keeping all other state.
     pub fn replace_suppressions(&mut self, suppress: Suppressions) {
         self.suppress = suppress;

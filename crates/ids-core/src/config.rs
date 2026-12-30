@@ -313,9 +313,49 @@ pub struct SuppressConfig {
     pub dst: Vec<String>,
     /// Addresses on either side.
     pub ip: Vec<String>,
+    /// In Kubernetes: the pod or Service behind the source address
+    /// (`src_k8s` in the alert), the destination's, the alert's process's
+    /// pod, and any of those three.
+    #[serde(skip_serializing_if = "K8sMatch::is_empty")]
+    pub src_k8s: K8sMatch,
+    #[serde(skip_serializing_if = "K8sMatch::is_empty")]
+    pub dst_k8s: K8sMatch,
+    #[serde(skip_serializing_if = "K8sMatch::is_empty")]
+    pub process_k8s: K8sMatch,
+    #[serde(skip_serializing_if = "K8sMatch::is_empty")]
+    pub k8s: K8sMatch,
     /// Why; for whoever reads the config next.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Names in Kubernetes, each a list of names or prefixes ending in `*`. All
+/// those given must hold; an alert without the names holds none of them.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct K8sMatch {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub namespace: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pod: Vec<String>,
+    /// `Deployment/checkout`, `DaemonSet/*`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workload: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub service: Vec<String>,
+    /// The container's name, for a process.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub container: Vec<String>,
+}
+
+impl K8sMatch {
+    pub fn is_empty(&self) -> bool {
+        self.namespace.is_empty()
+            && self.pod.is_empty()
+            && self.workload.is_empty()
+            && self.service.is_empty()
+            && self.container.is_empty()
+    }
 }
 
 /// Threat-intelligence lists: known-bad addresses, networks, domains and

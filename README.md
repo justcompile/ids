@@ -229,7 +229,25 @@ src = ["192.168.1.20"]               # also: dst, or ip for either side
 reason = "NAS checks for updates every 5 minutes"
 ```
 
-All conditions of an entry must hold, and one that would silence everything is an error. Addresses use the rule syntax (CIDR, `!`, `$HOME_NET`). Suppressed alerts are dropped before the log, the console and forwarding; the engine statistics count them as `suppressed`. A suppression applies in the process that raises the alert, so put it in the sensor's config, not the collector's.
+All conditions of an entry must hold, and one that would silence everything is an error. Addresses use the rule syntax (CIDR, `!`, `$HOME_NET`). Suppressed alerts are dropped before the log, the console and forwarding; the engine statistics count them as `suppressed`.
+
+In Kubernetes, entries can name pods and Services instead of addresses, which change as pods come and go:
+
+```toml
+[[detect.suppress]]
+rules = ["NET-2*"]
+k8s = { namespace = ["kube-system"] }               # any of the alert's names
+reason = "the cluster's own DNS and metrics traffic"
+
+[[detect.suppress]]
+src_k8s = { workload = ["Deployment/prometheus"] }  # also dst_k8s, process_k8s
+dst_k8s = { namespace = ["shop"], pod = ["web-*"] } # namespace, pod, workload, service, container
+reason = "scrapes every pod's /metrics"
+```
+
+These are checked once the alert has been named (`src_k8s`, `dst_k8s`, `process.k8s`); an alert without the names doesn't match. The others are checked as alerts are raised, before rate limits count them.
+
+A suppression applies in the process that raises the alert, and a collector (`serve`) also applies its own to the alerts sent to it, once it has named pods on other nodes. With the Helm chart, list them in `suppress` in the values; the agents and the collector all apply them.
 
 ### Reloading
 
@@ -240,7 +258,7 @@ sudo pkill -HUP -x ids                       # any mode
 curl -X POST -H "Authorization: Bearer $IDS_TOKEN" http://127.0.0.1:8080/api/rules/reload   # serve
 ```
 
-If anything fails to load, the error is reported and the current rules stay in place. Other settings, including `[detect.vars]`, need a restart. The endpoint reloads the engine inside `serve`, not remote sensors, and only works when a token is configured.
+If anything fails to load, the error is reported and the current rules stay in place. Other settings, including `[detect.vars]`, need a restart. The endpoint reloads the engine inside `serve` and the suppressions it applies to what is sent to it, not remote sensors, and only works when a token is configured.
 
 ## Anomaly baselines
 
@@ -325,7 +343,7 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 | `GET /api/stats?…same filters…` | Counts, 60-minute timeline, top rules and sources, sensors |
 | `GET /api/stream` | Server-Sent Events: `alert` events, plus `lagged` if the client fell behind |
 | `POST /api/ingest` | Body `{sensor, role, alerts: [...], stats}` (name up to 128 characters, role 32, stats 64 KB); `Authorization: Bearer <token>` when a token is configured. The collector remembers 1024 sensors, dropping the one heard from least recently |
-| `POST /api/rules/reload` | Reload rules and suppressions; needs a configured token. `422` with the reason if they don't load, `409` if this process only collects |
+| `POST /api/rules/reload` | Reload rules and suppressions (a collector's, for what is sent to it); needs a configured token. `422` with the reason if they don't load |
 | `GET /healthz` | Liveness check |
 
 ## Architecture

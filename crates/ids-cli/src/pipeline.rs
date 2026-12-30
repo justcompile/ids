@@ -127,6 +127,9 @@ pub fn spawn_engine(
                     if let Some(e) = &mut enrich {
                         e(&mut a);
                     }
+                    if engine.suppressed_once_named(&a) {
+                        continue;
+                    }
                     dispatcher.dispatch(a);
                 }
                 if last_stats.elapsed() >= Duration::from_secs(2) {
@@ -147,6 +150,9 @@ pub fn spawn_engine(
             for mut a in out.drain(..) {
                 if let Some(e) = &mut enrich {
                     e(&mut a);
+                }
+                if engine.suppressed_once_named(&a) {
+                    continue;
                 }
                 dispatcher.dispatch(a);
             }

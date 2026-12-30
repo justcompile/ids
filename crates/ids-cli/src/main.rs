@@ -637,14 +637,28 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
     let mut host_agent = None;
     // Kept until the engine has stopped.
     let mut tracking = None;
-    // The collector names what its senders could not: pods on other nodes.
+    // The collector names what its senders could not (pods on other nodes),
+    // then applies its own suppressions to what they send.
     let cluster = ids_host::kubernetes::PodNames::start_cluster(&cfg.kubernetes)?;
-    if let Some(names) = cluster.clone() {
-        state.on_ingest(move |a| names.name_or_wait(a));
+    let ingest_suppress =
+        Arc::new(std::sync::RwLock::new(Suppressions::compile(&cfg.detect.suppress, &cfg.detect.vars)?));
+    {
+        let (names, suppress) = (cluster.clone(), ingest_suppress.clone());
+        state.on_ingest(move |a, last| {
+            if names.as_ref().is_some_and(|n| n.name_or_wait(a)) && !last {
+                return ids_server::Ingest::Hold;
+            }
+            match suppress.read().unwrap_or_else(|e| e.into_inner()).matches_any(a) {
+                true => ids_server::Ingest::Drop,
+                false => ids_server::Ingest::Keep,
+            }
+        });
     }
     if !roles.is_empty() {
         let rules = pipeline::rules(cfg, explicit_rules)?;
-        let (reloader, updates) = origin.reloader(&rules);
+        let (reloader, reloaded) = origin.reloader(&rules);
+        let (to_engine, updates) = bounded(1);
+        share_updates(reloaded, ingest_suppress, Some(to_engine))?;
         let engine = Engine::new(&cfg.detect, rules)?;
         let r = reloader.clone();
         state.on_reload(move || Ok(serde_json::to_value(r.reload()?)?));
@@ -698,6 +712,16 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
             Some(pipeline::spawn_engine(engine, sinks.dispatcher, pkt_rx, host_rx, updates, on_stats, enrich));
     } else {
         tracing::info!("collector only: waiting for remote sensors and agents on /api/ingest");
+        // Reloading applies to the suppressions of what is sent to it.
+        let (reloader, reloaded) = origin.reloader(&RuleSet::default());
+        share_updates(reloaded, ingest_suppress, None)?;
+        let r = reloader.clone();
+        state.on_reload(move || Ok(serde_json::to_value(r.reload()?)?));
+        let n = notify.clone();
+        reload::on_sighup(reloader, move || {
+            STOP.store(true, Ordering::SeqCst);
+            n.notify_one();
+        })?;
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -714,6 +738,26 @@ fn cmd_serve(cfg: &Config, explicit_rules: bool, origin: Origin, opts: ServeOpts
         let _ = h.join();
     }
     res
+}
+
+/// Applies reloaded suppressions to the alerts sent to the collector too,
+/// and hands the update on to the engine, if one runs.
+fn share_updates(
+    reloaded: Receiver<Update>,
+    ingest: Arc<std::sync::RwLock<Suppressions>>,
+    engine: Option<Sender<Update>>,
+) -> anyhow::Result<()> {
+    std::thread::Builder::new().name("ids-reload-share".into()).spawn(move || {
+        for u in reloaded {
+            *ingest.write().unwrap_or_else(|e| e.into_inner()) = u.suppress.clone();
+            if let Some(tx) = &engine {
+                if tx.send(u).is_err() {
+                    break;
+                }
+            }
+        }
+    })?;
+    Ok(())
 }
 
 // -------------------------------------------------------------------- misc

@@ -10,4 +10,4 @@ mod api;
 mod state;
 
 pub use api::{router, serve};
-pub use state::{AlertFilter, SensorInfo, ServerSink, ServerState};
+pub use state::{AlertFilter, Ingest, SensorInfo, ServerSink, ServerState};

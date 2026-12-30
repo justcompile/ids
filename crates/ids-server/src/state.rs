@@ -90,10 +90,22 @@ pub struct ServerState {
     /// Alerts held back for [`on_ingest`](Self::on_ingest) to try again,
     /// until when.
     pending: Mutex<Vec<(Instant, Alert)>>,
+    /// Alerts sent to it that its suppressions dropped.
+    suppressed: Mutex<u64>,
 }
 
-/// Returns whether the alert is worth trying again shortly.
-type IngestFn = Box<dyn Fn(&mut Alert) -> bool + Send + Sync>;
+/// What to do with an alert sent to the collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ingest {
+    Keep,
+    /// Try again shortly: a name may yet come.
+    Hold,
+    /// Suppressed.
+    Drop,
+}
+
+/// Given whether this is the last try, says what to do with the alert.
+type IngestFn = Box<dyn Fn(&mut Alert, bool) -> Ingest + Send + Sync>;
 
 /// How long an alert is held back for names that may yet come.
 pub const HOLD_FOR_NAMES: std::time::Duration = std::time::Duration::from_secs(5);
@@ -123,44 +135,58 @@ impl ServerState {
             reload: OnceLock::new(),
             on_ingest: OnceLock::new(),
             pending: Mutex::new(Vec::new()),
+            suppressed: Mutex::new(0),
         })
     }
 
     /// Sets what is done to each alert sent to `/api/ingest` before it is
-    /// kept: `f` returns whether to try again shortly, as when a name may
-    /// yet come. Only the first call counts.
-    pub fn on_ingest(&self, f: impl Fn(&mut Alert) -> bool + Send + Sync + 'static) {
+    /// kept: `f` names it, and says whether to keep it, try again shortly
+    /// (a name may yet come), or drop it (suppressed). On the last try it
+    /// is told so, and holding is keeping. Only the first call counts.
+    pub fn on_ingest(&self, f: impl Fn(&mut Alert, bool) -> Ingest + Send + Sync + 'static) {
         let _ = self.on_ingest.set(Box::new(f));
     }
 
-    /// Records an alert sent to `/api/ingest`, or holds it back for a while.
-    pub fn ingest(&self, mut alert: Alert) {
-        if let Some(f) = self.on_ingest.get() {
-            if f(&mut alert) {
-                let mut pending = self.pending.lock().unwrap();
-                if pending.len() < MAX_PENDING {
-                    pending.push((Instant::now() + HOLD_FOR_NAMES, alert));
-                    return;
-                }
+    /// Records an alert sent to `/api/ingest`, holds it back for a while, or
+    /// drops it.
+    pub fn ingest(&self, alert: Alert) {
+        if let Some((until, alert)) = self.settle(Instant::now() + HOLD_FOR_NAMES, alert, false) {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.len() < MAX_PENDING {
+                pending.push((until, alert));
+                return;
             }
-        }
-        self.record(alert);
-    }
-
-    /// Tries alerts held back again, and records those done with or held
-    /// long enough (all of them, with `all`).
-    pub fn retry_pending(&self, all: bool) {
-        let held = std::mem::take(&mut *self.pending.lock().unwrap());
-        let mut still = Vec::new();
-        for (until, mut alert) in held {
-            let again = self.on_ingest.get().is_some_and(|f| f(&mut alert));
-            if again && !all && Instant::now() < until {
-                still.push((until, alert));
-            } else {
+            drop(pending);
+            // Too many held back: decided now.
+            if let Some((_, alert)) = self.settle(until, alert, true) {
                 self.record(alert);
             }
         }
+    }
+
+    /// Records or drops an alert as [`on_ingest`](Self::on_ingest) says, or
+    /// gives it back to be held until `until`.
+    fn settle(&self, until: Instant, mut alert: Alert, last: bool) -> Option<(Instant, Alert)> {
+        let last = last || Instant::now() >= until;
+        match self.on_ingest.get().map_or(Ingest::Keep, |f| f(&mut alert, last)) {
+            Ingest::Hold if !last => return Some((until, alert)),
+            Ingest::Drop => *self.suppressed.lock().unwrap() += 1,
+            Ingest::Keep | Ingest::Hold => self.record(alert),
+        }
+        None
+    }
+
+    /// Tries alerts held back again, and settles those done with or held
+    /// long enough (all of them, with `all`).
+    pub fn retry_pending(&self, all: bool) {
+        let held = std::mem::take(&mut *self.pending.lock().unwrap());
+        let still: Vec<_> = held.into_iter().filter_map(|(until, alert)| self.settle(until, alert, all)).collect();
         self.pending.lock().unwrap().extend(still);
+    }
+
+    /// Alerts sent to it that its suppressions dropped.
+    pub fn suppressed(&self) -> u64 {
+        *self.suppressed.lock().unwrap()
     }
 
     /// Sets what `POST /api/rules/reload` does. Only the first call counts.
@@ -390,6 +416,7 @@ impl ServerState {
             "started_at": rfc3339::format(self.started_at),
             "now": rfc3339::format(now),
             "total_received": self.total_received(),
+            "suppressed": self.suppressed(),
             "stored": q.len(),
             "matched": matched,
             "by_severity": by_severity,
@@ -436,10 +463,14 @@ mod tests {
     fn names_alerts_sent_to_it() {
         let st = ServerState::new(10, None);
         st.ingest(alert(Severity::Low, "10.0.0.1", "R"));
-        // Named the second time it is tried.
-        st.on_ingest(|a| {
-            a.tags.push("tried".into());
-            a.tags.len() < 2
+        // Named the second time it is tried; rule S suppressed, once named.
+        st.on_ingest(|a, last| {
+            a.tags.push(if last { "last" } else { "tried" }.into());
+            match (a.tags.len() < 2, a.rule_id.as_str()) {
+                (true, _) => Ingest::Hold,
+                (false, "S") => Ingest::Drop,
+                (false, _) => Ingest::Keep,
+            }
         });
         let a = alert(Severity::Low, "10.0.0.2", "R");
         let id = a.id.clone();
@@ -447,10 +478,19 @@ mod tests {
         assert!(st.get(&id).is_none(), "held back");
         st.retry_pending(false);
         assert_eq!(st.get(&id).unwrap().tags, ["tried", "tried"]);
-        // Kept anyway when stopping.
-        st.pending.lock().unwrap().push((Instant::now() + HOLD_FOR_NAMES, alert(Severity::Low, "10.0.0.4", "R")));
+        let s = alert(Severity::Low, "10.0.0.5", "S");
+        let sid = s.id.clone();
+        st.ingest(s);
+        st.retry_pending(false);
+        assert!(st.get(&sid).is_none());
+        assert_eq!(st.suppressed(), 1);
+        // Decided when stopping, as the last try.
+        let a = alert(Severity::Low, "10.0.0.4", "R");
+        let id4 = a.id.clone();
+        st.pending.lock().unwrap().push((Instant::now() + HOLD_FOR_NAMES, a));
         st.retry_pending(true);
         assert!(st.pending.lock().unwrap().is_empty());
+        assert_eq!(st.get(&id4).unwrap().tags, ["last"]);
         // Its own alerts were named as they were made.
         let own = alert(Severity::Low, "10.0.0.3", "R");
         let id = own.id.clone();

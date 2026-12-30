@@ -353,7 +353,14 @@ The complications:
      first programs can use it, so an alert that may be about a pod just
      started is held back up to 5 s for it. The kind test has two nodes,
      with the probe and the collector on different ones.
-   - Rules and suppressions on them.
+   - Suppressions on them: done. `[[detect.suppress]]` takes `src_k8s`,
+     `dst_k8s`, `process_k8s` and `k8s` (any of them), by namespace, pod,
+     workload, Service and container. These are checked once alerts are
+     named, and a collector applies its own to what is sent to it, after
+     naming pods on other nodes. The chart takes them as `suppress` in its
+     values.
+   - Rules on them: host and network rules are matched before alerts are
+     named, so this needs names at detection time; left for later.
    - Anomaly baselines per workload, with first-seen destinations.
 
    Done when a pod replaced by a new replica is judged against its
