@@ -13,8 +13,9 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 REPO_URL = "https://github.com/justcompile/ids/"
-# Pages mdBook generates from the others, with the same links.
-SKIP = {"print.html", "toc.html", "404.html"}
+# Where the site is served from (VitePress's `base`).
+BASE = "/ids/"
+SKIP = {"404.html"}
 
 
 class Page(HTMLParser):
@@ -55,9 +56,21 @@ def main(site, repo):
             url = urlsplit(href)
             if url.scheme or href.startswith("//"):
                 continue
-            target = page if not url.path else (page.parent / unquote(url.path)).resolve()
+            path = unquote(url.path)
+            if not path:
+                target = page
+            elif path.startswith(BASE):
+                target = site / path[len(BASE):]
+            elif path.startswith("/"):
+                errors.append(f"{where}: outside the site's base {BASE}")
+                continue
+            else:
+                target = (page.parent / path).resolve()
             if target.is_dir():
                 target = target / "index.html"
+            elif not target.exists() and target.with_name(target.name + ".html").exists():
+                # Clean URLs: /ids/running/sensor is running/sensor.html.
+                target = target.with_name(target.name + ".html")
             if not target.exists():
                 errors.append(f"{where}: no such page")
             elif url.fragment and target.suffix == ".html" and unquote(url.fragment) not in parse(target).ids:

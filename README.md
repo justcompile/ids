@@ -70,7 +70,7 @@ The [documentation site](https://justcompile.github.io/ids/) is built from [`doc
 ```sh
 make help          # list targets
 make check         # fmt check + clippy (with and without libpcap) + tests + rules check
-make docs          # build the documentation site into target/book, and check its links
+make docs          # build the documentation site (needs Node.js), and check its links
 ```
 
 Requires Rust 1.95 or newer. More in [Development](docs/development.md); planned work is in [TODO.md](TODO.md).

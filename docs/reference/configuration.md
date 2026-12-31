@@ -8,6 +8,4 @@ Every setting has a default, so no configuration file is required. `./ids.toml` 
 
 ## Every key
 
-```toml
-{{#include ../../config/ids.example.toml}}
-```
+<<< @/../config/ids.example.toml

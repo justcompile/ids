@@ -33,10 +33,10 @@ The same objects serve x86_64 and arm64 and every kernel since 5.8. Where the ke
 | `ci.yml` | pushes to `main`, pull requests | `make lint`, `make test` on Ubuntu and macOS, a build on the minimum Rust version, a build plus smoke test without libpcap, the eBPF object rebuilt, compared with the committed one and loaded, and the Linux release build run on every supported distribution (x86_64 and arm64) |
 | `fuzz.yml` | changes to `crates/`, `fuzz/` or `rules/`; nightly | On changes, builds every fuzz target and runs it over its seeds (`make fuzz-check`). Nightly, fuzzes every target for 10 minutes in parallel, continuing from the inputs earlier nights found (kept in the Actions cache). Crashing inputs are uploaded as an artifact |
 | `security.yml` | dependency changes, Mondays | `cargo audit` against the RustSec advisory database |
-| `docs.yml` | changes to `docs/`, `book.toml` or the example config | Builds this site with mdBook and checks its links (`make docs`); on `main`, publishes it on GitHub Pages |
+| `docs.yml` | changes to `docs/` or the example config | Builds this site with VitePress and checks its links (`make docs`); on `main`, publishes it on GitHub Pages |
 | `release.yml` | `v*` tags | Checks the tag matches the crate version, builds Linux x86_64, Linux arm64 and macOS arm64 archives with checksums, publishes a GitHub release |
 
-Dependabot opens weekly grouped PRs for Cargo dependencies and GitHub Actions. To cut a release, bump `version` in `Cargo.toml`, then `git tag v0.2.0 && git push --tags`.
+Dependabot opens weekly grouped PRs for Cargo dependencies, GitHub Actions and the documentation site's npm packages. To cut a release, bump `version` in `Cargo.toml`, then `git tag v0.2.0 && git push --tags`.
 
 ## Benchmarks
 
@@ -68,7 +68,12 @@ A crash leaves the input in `fuzz/artifacts/<target>/`. Reproduce it with `cd fu
 
 ## Documentation
 
-This site is built from `docs/` with [mdBook](https://rust-lang.github.io/mdBook/) (`cargo install mdbook`, or `brew install mdbook`). `make docs` builds it into `target/book` and checks every link between pages, and every link to a file in the repository; `make docs-serve` serves it on <http://localhost:3000>, rebuilt as you edit. The contents are in `docs/SUMMARY.md`. The configuration reference includes `config/ids.example.toml` as it is, so documenting a key there documents it here.
+This site is built from `docs/` with [VitePress](https://vitepress.dev/), which needs Node.js 20 or newer. `make docs` installs it in `docs/node_modules` the first time, builds the site into `docs/.vitepress/dist`, and checks every link between pages, the anchor it points to, and every link to a file in the repository. `make docs-serve` serves it on <http://localhost:5173>, updated as you edit.
+
+- **Pages** are the Markdown files in `docs/`, which also read on GitHub. A new page needs an entry in the sidebar, in `docs/.vitepress/config.mts`.
+- **The landing page** is `docs/index.md`; its cards are in its front matter.
+- **The configuration reference** includes `config/ids.example.toml` as it is, so documenting a key there documents it here.
+- **VitePress pins Vite 5**, whose development server has security advisories, so `docs/package.json` overrides it with a fixed Vite 6.
 
 Planned work is tracked in [TODO.md](https://github.com/justcompile/ids/blob/main/TODO.md).
 

@@ -16,3 +16,8 @@ ids.toml
 
 # Downloaded threat-intel lists ([detect.intel] cache_dir).
 intel-cache/
+
+# The documentation site's tools and output (make docs).
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
