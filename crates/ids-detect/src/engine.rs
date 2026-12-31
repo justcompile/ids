@@ -43,6 +43,8 @@ pub struct EngineSnapshot {
     pub rules_network: usize,
     pub rules_host: usize,
     pub anomaly_hosts: usize,
+    /// Workloads in Kubernetes with a baseline.
+    pub anomaly_workloads: usize,
     pub top_talkers: Vec<Talker>,
     /// Entries each table holds in memory; all are capped.
     pub tracked: BTreeMap<&'static str, usize>,
@@ -214,6 +216,14 @@ impl Engine {
             self.stats.alerts = self.stats.alerts.saturating_sub(1);
         }
         silenced
+    }
+
+    /// Names addresses in Kubernetes for the anomaly detector, so that pods
+    /// share their workload's baseline.
+    pub fn name_pods(&mut self, pod_of: crate::anomaly::PodOf) {
+        if let Some(an) = &mut self.anomaly {
+            an.name_pods(pod_of);
+        }
     }
 
     /// Swaps in a new suppression list, keeping all other state.
@@ -463,6 +473,7 @@ impl Engine {
         s.flows_total = self.flows.total_flows;
         s.flows_active = self.flows.len();
         s.anomaly_hosts = self.anomaly.as_ref().map_or(0, |a| a.baseline().hosts.len());
+        s.anomaly_workloads = self.anomaly.as_ref().map_or(0, |a| a.baseline().workloads.len());
         s.intel_indicators = self.intel.as_ref().map_or(0, |i| i.set().len());
         s.tracked = self.tracked();
         let mut talkers: Vec<Talker> = self.talkers.iter().map(|(ip, b)| Talker { ip: *ip, bytes: *b }).collect();

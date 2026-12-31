@@ -427,27 +427,42 @@ fn parse_pod(v: &Value, now: Timestamp) -> Option<(String, Pod)> {
     Some((uid, pod))
 }
 
+/// The pod or Service that had an address at a time.
+pub type AddrNamer = Box<dyn FnMut(IpAddr, Timestamp) -> Option<K8sEndpoint> + Send>;
+
 /// Names pods in alerts for this process: from the API where it can ask
 /// (answering on `socket` too, for a process next to it that cannot), else
 /// by asking the process at `socket`. `None` if neither.
 pub fn namer(cfg: &KubernetesConfig) -> anyhow::Result<Option<Enricher>> {
+    Ok(namers(cfg)?.map(|(enrich, _)| enrich))
+}
+
+/// As [`namer`], with a way to name addresses as well, from the same source.
+pub fn namers(cfg: &KubernetesConfig) -> anyhow::Result<Option<(Enricher, AddrNamer)>> {
     if let Some(names) = PodNames::start(cfg)? {
         #[cfg(unix)]
         if let Some(path) = &cfg.socket {
             crate::pod_socket::serve(names.table.clone(), path)?;
         }
-        return Ok(Some(names.enricher()));
+        return Ok(Some((names.enricher(), names.addr_namer())));
     }
     #[cfg(unix)]
     if let (Some(path), false) = (&cfg.socket, cfg.enabled == Toggle::Off) {
-        let ask = std::cell::RefCell::new(crate::pod_socket::AskHost::new(path.clone()));
-        return Ok(Some(Box::new(move |a: &mut Alert| {
+        // One connection for both.
+        let ask = Arc::new(std::sync::Mutex::new(crate::pod_socket::AskHost::new(path.clone())));
+        let for_addrs = ask.clone();
+        let enrich: Enricher = Box::new(move |a: &mut Alert| {
+            let mut guard = ask.lock().unwrap_or_else(|e| e.into_inner());
+            let ask = std::cell::RefCell::new(&mut *guard);
             name_alert(
                 a,
                 |uid, container| ask.borrow_mut().lookup(uid, container),
                 |ip, at| ask.borrow_mut().lookup_addr(ip, at),
             )
-        })));
+        });
+        let addrs: AddrNamer =
+            Box::new(move |ip, at| for_addrs.lock().unwrap_or_else(|e| e.into_inner()).lookup_addr(ip, at));
+        return Ok(Some((enrich, addrs)));
     }
     Ok(None)
 }
@@ -562,6 +577,12 @@ impl PodNames {
     pub fn enricher(&self) -> Enricher {
         let names = self.clone();
         Box::new(move |a: &mut Alert| names.name(a))
+    }
+
+    /// Names addresses, for the anomaly detector's baselines by workload.
+    pub fn addr_namer(&self) -> AddrNamer {
+        let table = self.table.clone();
+        Box::new(move |ip, at| table.read().unwrap_or_else(|e| e.into_inner()).lookup_addr(ip, at))
     }
 
     pub fn stop(&self) {

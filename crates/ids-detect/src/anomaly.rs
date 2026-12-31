@@ -23,11 +23,20 @@
 //!
 //! The learned baseline serialises to JSON so it can be trained on a capture
 //! (`ids pcap --learn`) and loaded by a live sensor.
+//!
+//! **In Kubernetes**, pods come and go and their addresses are reused, so a
+//! baseline per address fails both ways: a new pod has none, and a reused
+//! address inherits another pod's. Given a way to name addresses
+//! ([`PodOf`]), a pod's samples go to its **workload's** baseline instead
+//! (`shop/Deployment/checkout`), one sample per pod: a new replica is judged
+//! against it from its first minute, and scaling up does not itself look
+//! anomalous. A CronJob's Jobs share the CronJob's; bare pods and one-off
+//! Jobs, their namespace's ([`baseline_key`]).
 
 use crate::rules::IpList;
 use crate::window::{make_room, Cooldown, MAX_KEYS};
 use ids_core::config::AnomalyConfig;
-use ids_core::{Alert, AlertSource, DetectionKind, Severity};
+use ids_core::{Alert, AlertSource, DetectionKind, K8sEndpoint, Severity};
 use ids_net::names::NameCache;
 use ids_net::{FlowUpdate, Packet, Transport};
 use serde::{Deserialize, Serialize};
@@ -129,6 +138,38 @@ pub struct Baseline {
     pub version: u32,
     pub bucket_secs: u64,
     pub hosts: BTreeMap<IpAddr, HostBaseline>,
+    /// By workload in Kubernetes ([`baseline_key`]), for pods.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub workloads: BTreeMap<String, HostBaseline>,
+}
+
+/// Who an address belonged to at a time, in Kubernetes.
+pub type PodOf = Box<dyn FnMut(IpAddr, jiff::Timestamp) -> Option<K8sEndpoint> + Send>;
+
+/// The baseline a pod's samples go to: its workload's
+/// (`namespace/Kind/name`); for a Job started by a CronJob, the CronJob's,
+/// as the Job's name changes each run; for a bare pod or a one-off Job, its
+/// namespace's. `None` for what is not a pod (a Service's address).
+pub fn baseline_key(e: &K8sEndpoint) -> Option<String> {
+    e.pod.as_ref()?;
+    let ns = &e.namespace;
+    Some(match e.workload.as_deref() {
+        Some(w) => match w.strip_prefix("Job/") {
+            Some(job) => match cron_job(job) {
+                Some(cron) => format!("{ns}/CronJob/{cron}"),
+                None => ns.clone(),
+            },
+            None => format!("{ns}/{w}"),
+        },
+        None => ns.clone(),
+    })
+}
+
+/// The CronJob a Job's name says started it: a CronJob names its Jobs
+/// `<cronjob>-<scheduled minute since 1970>`.
+fn cron_job(job: &str) -> Option<&str> {
+    let (name, minute) = job.rsplit_once('-')?;
+    (minute.len() >= 8 && minute.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty()).then_some(name)
 }
 
 impl Baseline {
@@ -283,17 +324,25 @@ pub struct AnomalyDetector {
     current: Option<i64>,
     buckets: HashMap<IpAddr, Bucket>,
     cooldown: Cooldown<(IpAddr, Metric)>,
+    /// Names addresses in Kubernetes, where there is a way to.
+    pods: Option<PodOf>,
+    /// Pods' addresses: their baseline, and the last bucket they sent in.
+    members: HashMap<IpAddr, (String, i64)>,
 }
 
 /// Hard cap on profiled hosts, to bound memory.
 const MAX_HOSTS: usize = 20_000;
+/// A pod that sends nothing is sampled (as idle) for this many buckets,
+/// while it lasts.
+const MEMBER_IDLE: i64 = 10;
 /// Damping applied when learning from an anomalous bucket.
 const ANOMALY_DAMPING: f64 = 0.1;
 
 impl AnomalyDetector {
     pub fn new(cfg: AnomalyConfig, vars: &BTreeMap<String, String>) -> anyhow::Result<Self> {
         let monitored = IpList::parse_str(&cfg.monitored, vars)?;
-        let mut baseline = Baseline { version: 1, bucket_secs: cfg.bucket_secs, hosts: BTreeMap::new() };
+        let mut baseline =
+            Baseline { version: 1, bucket_secs: cfg.bucket_secs, hosts: BTreeMap::new(), workloads: BTreeMap::new() };
         if let Some(path) = cfg.baseline_path.as_deref().filter(|p| p.exists()) {
             let loaded =
                 Baseline::load(path).map_err(|e| anyhow::anyhow!("loading baseline {}: {e}", path.display()))?;
@@ -305,7 +354,12 @@ impl AnomalyDetector {
                     cfg.bucket_secs
                 );
             }
-            tracing::info!("loaded anomaly baseline for {} hosts from {}", loaded.hosts.len(), path.display());
+            tracing::info!(
+                "loaded anomaly baseline for {} hosts and {} workloads from {}",
+                loaded.hosts.len(),
+                loaded.workloads.len(),
+                path.display()
+            );
             baseline = loaded;
         }
         let cd = cfg.cooldown_secs as f64;
@@ -316,7 +370,15 @@ impl AnomalyDetector {
             current: None,
             buckets: HashMap::new(),
             cooldown: Cooldown::new(cd),
+            pods: None,
+            members: HashMap::new(),
         })
+    }
+
+    /// Names addresses with `pod_of`, so that pods share their workload's
+    /// baseline.
+    pub fn name_pods(&mut self, pod_of: PodOf) {
+        self.pods = Some(pod_of);
     }
 
     pub fn baseline(&self) -> &Baseline {
@@ -371,7 +433,11 @@ impl AnomalyDetector {
     /// Hosts and peers held in memory, for monitoring.
     pub fn tracked(&self) -> usize {
         let bucket = |b: &Bucket| b.dsts.len() + b.peers.len() + b.services.len();
-        self.baseline.hosts.len() + self.buckets.values().map(bucket).sum::<usize>() + self.cooldown.len()
+        self.baseline.hosts.len()
+            + self.baseline.workloads.len()
+            + self.members.len()
+            + self.buckets.values().map(bucket).sum::<usize>()
+            + self.cooldown.len()
     }
 
     /// Closes the in-progress bucket (end of a capture).
@@ -386,17 +452,75 @@ impl AnomalyDetector {
         let end_ts = jiff::Timestamp::from_second((idx + 1) * bucket_secs).unwrap_or_else(|_| jiff::Timestamp::now());
         let now = (idx + 1) as f64 * bucket_secs as f64;
         let alpha = self.cfg.alpha.clamp(0.001, 1.0);
-        // Every known host gets a sample (zero if idle), so quiet periods are learned too.
+        let at = Judge { end_ts, now, bucket_secs };
+        // Which pods sent, named once a bucket, out of the packet path: at
+        // its end, as a new pod's address reaches the API after it starts
+        // sending; else at its start, for a pod that ended within it.
+        if let Some(pod_of) = &mut self.pods {
+            let start_ts = jiff::Timestamp::from_second(idx * bucket_secs).unwrap_or(end_ts);
+            let mut key_of = |ip| pod_of(ip, end_ts).or_else(|| pod_of(ip, start_ts)).as_ref().and_then(baseline_key);
+            let buckets = &self.buckets;
+            // Idle pods are sampled while they last.
+            self.members.retain(|ip, (key, last)| {
+                buckets.contains_key(ip) || (idx - *last <= MEMBER_IDLE && key_of(*ip).as_ref() == Some(key))
+            });
+            for ip in buckets.keys() {
+                match key_of(*ip) {
+                    Some(key) => {
+                        if self.members.len() < MAX_HOSTS || self.members.contains_key(ip) {
+                            self.members.insert(*ip, (key, idx));
+                        }
+                        // Learned for whatever had the address before.
+                        self.baseline.hosts.remove(ip);
+                    }
+                    None => {
+                        self.members.remove(ip);
+                    }
+                }
+            }
+        }
+        let empty = Bucket::default();
+
+        // Pods: a sample each for their workload's baseline, all judged
+        // against it as it was. Together they move it as far as one sample
+        // would, and count as one bucket of history (for warming up), so its
+        // memory is in buckets, however many replicas.
+        let mut groups: BTreeMap<&str, Vec<IpAddr>> = BTreeMap::new();
+        for (ip, (key, _)) in &self.members {
+            groups.entry(key.as_str()).or_default().push(*ip);
+        }
+        for (key, ips) in groups {
+            if self.baseline.workloads.len() >= MAX_HOSTS && !self.baseline.workloads.contains_key(key) {
+                continue;
+            }
+            let wb = self.baseline.workloads.entry(key.to_string()).or_default();
+            let share = alpha / ips.len() as f64;
+            for m in Metric::ALL {
+                let e = wb.metrics.entry(m).or_default();
+                let before = *e;
+                for ip in &ips {
+                    let bucket = self.buckets.get(ip).unwrap_or(&empty);
+                    let x = bucket.value(m);
+                    let anomalous =
+                        judge(&self.cfg, &mut self.cooldown, &before, m, x, *ip, bucket, Some(key), &at, names, out);
+                    e.update(x, if anomalous { share * ANOMALY_DAMPING } else { share });
+                }
+                e.n = before.n + 1;
+            }
+        }
+
+        // Other hosts: a baseline each. Every known host gets a sample (zero
+        // if idle), so quiet periods are learned too.
         let known: Vec<IpAddr> = self
             .baseline
             .hosts
             .keys()
             .copied()
             .chain(self.buckets.keys().copied())
+            .filter(|ip| !self.members.contains_key(ip))
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        let empty = Bucket::default();
         for host in known {
             let bucket = self.buckets.get(&host).unwrap_or(&empty);
             if self.baseline.hosts.len() >= MAX_HOSTS && !self.baseline.hosts.contains_key(&host) {
@@ -406,49 +530,81 @@ impl AnomalyDetector {
             for m in Metric::ALL {
                 let x = bucket.value(m);
                 let e = hb.metrics.entry(m).or_default();
-                let mut anomalous = false;
-                if e.n >= self.cfg.warmup_buckets {
-                    let std = e.std().max(0.1 * e.mean).max(m.abs_floor());
-                    let z = (x - e.mean) / std;
-                    if z >= self.cfg.z_threshold {
-                        anomalous = true;
-                        if !self.cfg.learn_only && self.cooldown.ready(&(host, m), now) {
-                            let sev = if z >= self.cfg.z_threshold * 3.0 { Severity::High } else { Severity::Medium };
-                            let alert = Alert::new(
-                                AlertSource::Network,
-                                DetectionKind::Anomaly,
-                                sev,
-                                m.rule_id(),
-                                format!("Anomalous {}", m.label()),
-                            )
-                            .at(end_ts)
-                            .src(host, None)
-                            .tags(["anomaly", m.name()])
-                            .description(format!(
-                                "{host} {} = {} in {}s (baseline {:.0} ± {:.0}, z = {:.1})",
-                                m.name(),
-                                x,
-                                bucket_secs,
-                                e.mean,
-                                e.std(),
-                                z
-                            ))
-                            .detail("metric", m.name())
-                            .detail("value", x)
-                            .detail("baseline_mean", (e.mean * 10.0).round() / 10.0)
-                            .detail("baseline_std", (e.std() * 10.0).round() / 10.0)
-                            .detail("z_score", (z * 10.0).round() / 10.0)
-                            .detail("bucket_secs", bucket_secs);
-                            out.push(bucket.explain(alert, host, m, names, now));
-                        }
-                    }
-                }
+                let anomalous = judge(&self.cfg, &mut self.cooldown, e, m, x, host, bucket, None, &at, names, out);
                 e.update(x, if anomalous { alpha * ANOMALY_DAMPING } else { alpha });
             }
         }
         self.buckets.clear();
         self.cooldown.gc(now);
     }
+}
+
+/// When the bucket being judged ends.
+struct Judge {
+    end_ts: jiff::Timestamp,
+    now: f64,
+    bucket_secs: i64,
+}
+
+/// Whether `x` is anomalous against `e`, a trusted baseline; raises the
+/// alert if so, unless only learning or cooling down. `workload` names the
+/// baseline, where it is a workload's.
+#[allow(clippy::too_many_arguments)]
+fn judge(
+    cfg: &AnomalyConfig,
+    cooldown: &mut Cooldown<(IpAddr, Metric)>,
+    e: &Ewma,
+    m: Metric,
+    x: f64,
+    host: IpAddr,
+    bucket: &Bucket,
+    workload: Option<&str>,
+    at: &Judge,
+    names: &NameCache,
+    out: &mut Vec<Alert>,
+) -> bool {
+    if e.n < cfg.warmup_buckets {
+        return false;
+    }
+    let std = e.std().max(0.1 * e.mean).max(m.abs_floor());
+    let z = (x - e.mean) / std;
+    if z < cfg.z_threshold {
+        return false;
+    }
+    if !cfg.learn_only && cooldown.ready(&(host, m), at.now) {
+        let sev = if z >= cfg.z_threshold * 3.0 { Severity::High } else { Severity::Medium };
+        let of = workload.map(|w| format!(" of {w}")).unwrap_or_default();
+        let mut alert = Alert::new(
+            AlertSource::Network,
+            DetectionKind::Anomaly,
+            sev,
+            m.rule_id(),
+            format!("Anomalous {}", m.label()),
+        )
+        .at(at.end_ts)
+        .src(host, None)
+        .tags(["anomaly", m.name()])
+        .description(format!(
+            "{host} {} = {} in {}s (baseline{of} {:.0} ± {:.0}, z = {:.1})",
+            m.name(),
+            x,
+            at.bucket_secs,
+            e.mean,
+            e.std(),
+            z
+        ))
+        .detail("metric", m.name())
+        .detail("value", x)
+        .detail("baseline_mean", (e.mean * 10.0).round() / 10.0)
+        .detail("baseline_std", (e.std() * 10.0).round() / 10.0)
+        .detail("z_score", (z * 10.0).round() / 10.0)
+        .detail("bucket_secs", at.bucket_secs);
+        if let Some(w) = workload {
+            alert = alert.detail("baseline", w);
+        }
+        out.push(bucket.explain(alert, host, m, names, at.now));
+    }
+    true
 }
 
 #[cfg(test)]
@@ -631,6 +787,161 @@ mod tests {
             AnomalyDetector::new(AnomalyConfig { monitored: "192.168.0.0/16".into(), ..cfg() }, &vars()).unwrap();
         assert!(simulate(&mut det, 30, 3000).is_empty());
         assert!(det.baseline().hosts.is_empty());
+    }
+
+    /// Pods by address: `10.244.0.<n>` is replica n of `shop/checkout`,
+    /// from `t0`; `10.244.9.<n>`, of `shop/other`.
+    fn pods() -> PodOf {
+        Box::new(|ip, _| {
+            let s = ip.to_string();
+            let workload = if s.starts_with("10.244.0.") {
+                "Deployment/checkout"
+            } else if s.starts_with("10.244.9.") {
+                "Deployment/other"
+            } else {
+                return None;
+            };
+            Some(K8sEndpoint {
+                namespace: "shop".into(),
+                pod: Some(format!("pod-{s}")),
+                workload: Some(workload.into()),
+                ..Default::default()
+            })
+        })
+    }
+
+    /// `minutes` of steady traffic from each of `replicas` pods, starting at
+    /// minute `from`; then, from `burster`, a burst.
+    fn replicas(
+        det: &mut AnomalyDetector,
+        from: u32,
+        minutes: u32,
+        replicas: &[&str],
+        burster: Option<&str>,
+    ) -> Vec<Alert> {
+        let mut flows = FlowTable::new(60.0, 10_000);
+        let mut out = Vec::new();
+        let mut feed = |p: Packet, out: &mut Vec<Alert>| {
+            let u = flows.update(&p);
+            det.on_packet(&p, &u, &NameCache::new(), out);
+        };
+        for m in from..from + minutes {
+            for (r, ip) in replicas.iter().enumerate() {
+                for i in 0..5u16 {
+                    let t = f64::from(m) * 60.0 + f64::from(i) * 10.0 + r as f64;
+                    feed(tcp(ip, 40000 + i, "93.184.216.1", 443, TcpFlags::SYN, t), &mut out);
+                }
+            }
+        }
+        let t0 = f64::from(from + minutes) * 60.0;
+        if let Some(ip) = burster {
+            for i in 0..3000u32 {
+                let mut p = tcp(ip, 50000, "198.51.100.200", 443, TcpFlags::ACK, t0 + f64::from(i) * 0.01);
+                p.wire_len = 1500;
+                feed(p, &mut out);
+            }
+        }
+        feed(tcp("10.0.0.99", 1, "10.0.0.1", 2, TcpFlags::SYN, t0 + 61.0), &mut out);
+        out
+    }
+
+    #[test]
+    fn a_new_pod_is_judged_by_its_workload_from_its_first_minute() {
+        let mut det = AnomalyDetector::new(cfg(), &vars()).unwrap();
+        det.name_pods(pods());
+        // Three replicas, learned for 30 minutes: normal.
+        let three = ["10.244.0.1", "10.244.0.2", "10.244.0.3"];
+        assert!(replicas(&mut det, 0, 30, &three, None).is_empty());
+        assert!(det.baseline.workloads.contains_key("shop/Deployment/checkout"));
+        assert!(det.baseline.hosts.keys().all(|ip| !ip.to_string().starts_with("10.244.")), "no baseline per address");
+        // A replica never seen before bursts in its first minute.
+        let alerts = replicas(&mut det, 31, 1, &three, Some("10.244.0.50"));
+        let a = alerts.iter().find(|a| a.rule_id == "ANOM-BYTES-OUT").expect("judged by its workload");
+        assert_eq!(a.src_ip, Some("10.244.0.50".parse().unwrap()));
+        assert_eq!(a.details["baseline"], "shop/Deployment/checkout");
+        assert!(a.description.as_deref().unwrap().contains("baseline of shop/Deployment/checkout"));
+    }
+
+    #[test]
+    fn scaling_up_is_not_anomalous() {
+        let mut det = AnomalyDetector::new(cfg(), &vars()).unwrap();
+        det.name_pods(pods());
+        assert!(replicas(&mut det, 0, 30, &["10.244.0.1", "10.244.0.2"], None).is_empty());
+        let ten: Vec<String> = (1..=10).map(|n| format!("10.244.0.{n}")).collect();
+        let ten: Vec<&str> = ten.iter().map(String::as_str).collect();
+        assert!(replicas(&mut det, 31, 5, &ten, None).is_empty());
+        // History is counted in buckets, however many replicas: 30 + 5, and
+        // the quiet one closed after each.
+        let n = det.baseline.workloads["shop/Deployment/checkout"].metrics[&Metric::FlowsOut].n;
+        assert_eq!(n, 30 + 1 + 5 + 1);
+    }
+
+    #[test]
+    fn ended_pods_are_not_sampled() {
+        let mut det = AnomalyDetector::new(cfg(), &vars()).unwrap();
+        let gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g = gone.clone();
+        let mut inner = pods();
+        det.name_pods(Box::new(move |ip, at| {
+            (ip.to_string() != "10.244.0.2" || !g.load(std::sync::atomic::Ordering::Relaxed)).then(|| inner(ip, at))?
+        }));
+        replicas(&mut det, 0, 3, &["10.244.0.1", "10.244.0.2"], None);
+        assert_eq!(det.members.len(), 2);
+        // One goes quiet: still sampled, as idle, while it lasts.
+        replicas(&mut det, 4, 1, &["10.244.0.1"], None);
+        assert_eq!(det.members.len(), 2);
+        gone.store(true, std::sync::atomic::Ordering::Relaxed);
+        replicas(&mut det, 6, 1, &["10.244.0.1"], None);
+        assert_eq!(det.members.keys().map(|ip| ip.to_string()).collect::<Vec<_>>(), ["10.244.0.1"]);
+    }
+
+    #[test]
+    fn a_reused_address_does_not_inherit_a_baseline() {
+        let mut det = AnomalyDetector::new(cfg(), &vars()).unwrap();
+        // Learned per address, before ids could name pods.
+        assert!(replicas(&mut det, 0, 30, &["10.244.9.1"], None).is_empty());
+        assert!(det.baseline.hosts.contains_key(&"10.244.9.1".parse().unwrap()));
+        // Now the address is a pod's, of a workload not seen yet: no
+        // baseline at all, rather than the address's.
+        det.name_pods(pods());
+        assert!(replicas(&mut det, 31, 1, &[], Some("10.244.9.1")).is_empty());
+        assert!(!det.baseline.hosts.contains_key(&"10.244.9.1".parse().unwrap()));
+        assert!(det.baseline.workloads.contains_key("shop/Deployment/other"));
+    }
+
+    #[test]
+    fn names_the_baseline_a_pod_goes_to() {
+        let pod = |workload: Option<&str>| K8sEndpoint {
+            namespace: "shop".into(),
+            pod: Some("p".into()),
+            workload: workload.map(str::to_string),
+            ..Default::default()
+        };
+        let key = |w| baseline_key(&pod(w));
+        assert_eq!(key(Some("Deployment/checkout")).as_deref(), Some("shop/Deployment/checkout"));
+        assert_eq!(key(Some("StatefulSet/db")).as_deref(), Some("shop/StatefulSet/db"));
+        assert_eq!(key(Some("Job/backup-29384756")).as_deref(), Some("shop/CronJob/backup"));
+        assert_eq!(key(Some("Job/migrate-v2")).as_deref(), Some("shop"), "a one-off Job");
+        assert_eq!(key(Some("Job/123")).as_deref(), Some("shop"));
+        assert_eq!(key(None).as_deref(), Some("shop"), "a bare pod");
+        let svc = K8sEndpoint { namespace: "shop".into(), service: Some("api".into()), ..Default::default() };
+        assert_eq!(baseline_key(&svc), None);
+    }
+
+    #[test]
+    fn workload_baselines_are_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baseline.json");
+        let mut det =
+            AnomalyDetector::new(AnomalyConfig { baseline_path: Some(path.clone()), ..cfg() }, &vars()).unwrap();
+        det.name_pods(pods());
+        replicas(&mut det, 0, 3, &["10.244.0.1"], None);
+        det.save_baseline().unwrap();
+        let loaded = Baseline::load(&path).unwrap();
+        assert!(loaded.workloads.contains_key("shop/Deployment/checkout"));
+        // A baseline saved before workloads existed still loads.
+        std::fs::write(&path, r#"{"version": 1, "bucket_secs": 60, "hosts": {}}"#).unwrap();
+        assert!(Baseline::load(&path).unwrap().workloads.is_empty());
     }
 
     #[test]

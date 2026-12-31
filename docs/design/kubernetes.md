@@ -361,7 +361,17 @@ The complications:
      values.
    - Rules on them: host and network rules are matched before alerts are
      named, so this needs names at detection time; left for later.
-   - Anomaly baselines per workload, with first-seen destinations.
+   - Anomaly baselines per workload: done. Where pods are named, a pod's
+     samples go to its workload's baseline, one per pod, with the CronJob
+     and namespace fallbacks above. A bucket's samples together move the
+     baseline as one would, and count as one bucket of warm-up. Addresses
+     are named once a bucket, when it closes, out of the packet path; a
+     pod's address loses its baseline per address. An idle pod is sampled
+     as idle while it lasts, for up to 10 buckets. Baselines by workload
+     are saved with the others.
+   - Left for later: first-seen destinations by workload, and adapting
+     faster after a rollout (which needs the ReplicaSet or image in the
+     pod's names).
 
    Done when a pod replaced by a new replica is judged against its
    workload's baseline from its first minute.

@@ -13,7 +13,7 @@ Three detection methods run over the same event stream:
 | **Signatures** | YAML rules matching packet headers, TCP flags, payload content/regex, parsed HTTP, DNS and TLS fields (server name and JA4 fingerprint, from TLS over TCP and from QUIC/HTTP/3), or host event fields. 47 rules ship in `rules/`. |
 | **Behaviour** | Port scans and host sweeps, SYN floods, brute force, DNS tunnelling, C2 beaconing, conflicting TCP retransmissions (IDS evasion), authentication failure bursts ("success after failures"), file integrity and persistence changes. |
 | **Threat intel** | Lists of known-bad addresses, networks, domains and JA4 fingerprints, from files or HTTPS feeds, refreshed while running and matched against connections, DNS lookups, TLS server names and HTTP hosts. |
-| **Anomaly** | Per-host EWMA baselines of outbound bytes, packets, connections and fan-out; flags large z-score deviations and names the busiest peers and ports. The baseline can be learned from a capture and saved. |
+| **Anomaly** | Per-host EWMA baselines of outbound bytes, packets, connections and fan-out (per workload, for pods in Kubernetes); flags large z-score deviations and names the busiest peers and ports. The baseline can be learned from a capture and saved. |
 
 Alerts are EVE-style JSON lines, so you can ship them to Loki, Elastic, Splunk or any SIEM, and they stream live to the dashboard. When the source looked the destination up in DNS, alerts carry the name as `dst_name`, so a beacon to a bare address still says which domain it belongs to.
 
@@ -268,6 +268,8 @@ By default each host is profiled live, and alerts start after a warm-up of 15 on
 ids pcap normal-week.pcap --learn --baseline baseline.json
 sudo ids sensor -i eth0 --baseline baseline.json   # updated and re-saved every 5 minutes
 ```
+
+In Kubernetes, where pods come and go and their addresses are reused, a pod is profiled as part of its **workload** instead (`shop/Deployment/checkout`): every replica adds a sample a minute to one baseline, so a new pod is judged from its first minute, and scaling from 3 replicas to 10 is not itself anomalous. A CronJob's Jobs share the CronJob's baseline; bare pods and one-off Jobs, their namespace's. Alerts say which baseline they were judged against (`baseline` in the details). This needs pods named ([On Kubernetes](#on-kubernetes)); other addresses, such as the nodes', keep a baseline each. Workload baselines are saved with the others, so they survive restarts.
 
 ## Threat intel
 
