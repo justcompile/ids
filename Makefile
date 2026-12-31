@@ -18,7 +18,7 @@ FUZZ_TARGETS := capture decode dns http tls tls_assembler stream quic engine int
 # musl binary) otherwise builds for the platform it was compiled for.
 FUZZ_TRIPLE  ?= $(shell rustc +nightly -vV 2>/dev/null | sed -n 's/^host: //p')
 FUZZ_CARGO   := cargo +nightly fuzz
-MDBOOK  ?= mdbook
+NPM     ?= npm
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e soak bench fmt fmt-check clippy lint check \
@@ -155,12 +155,16 @@ install: $(BIN) ## Install the binary (PREFIX=/usr/local)
 
 # ------------------------------------------------------------------- docs
 
-docs: ## Build the documentation site into target/book, and check its links
-	$(MDBOOK) build
-	python3 -I .github/scripts/check-links.py target/book .
+docs: docs/node_modules ## Build the documentation site into docs/.vitepress/dist, and check its links
+	$(NPM) --prefix docs run build
+	python3 -I .github/scripts/check-links.py docs/.vitepress/dist .
 
-docs-serve: ## Serve the documentation site on localhost:3000, rebuilt on changes
-	$(MDBOOK) serve --open
+docs-serve: docs/node_modules ## Serve the documentation site on localhost:5173, updated as you edit
+	$(NPM) --prefix docs run dev -- --open
+
+docs/node_modules: docs/package-lock.json
+	$(NPM) --prefix docs ci --no-audit --no-fund
+	@touch $@
 
 install-systemd: $(BIN) ## Install binary, rules, config and systemd units (Linux, as root)
 	packaging/install-systemd.sh $(BIN) $(PREFIX)
