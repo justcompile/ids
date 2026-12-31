@@ -18,11 +18,12 @@ FUZZ_TARGETS := capture decode dns http tls tls_assembler stream quic engine int
 # musl binary) otherwise builds for the platform it was compiled for.
 FUZZ_TRIPLE  ?= $(shell rustc +nightly -vV 2>/dev/null | sed -n 's/^host: //p')
 FUZZ_CARGO   := cargo +nightly fuzz
+MDBOOK  ?= mdbook
 
 .DEFAULT_GOAL := help
 .PHONY: help build release build-nopcap test test-e2e soak bench fmt fmt-check clippy lint check \
         rules-check fuzz fuzz-build fuzz-all fuzz-check fuzz-list demo demo-pcap serve-demo serve sensor agent interfaces install install-systemd ebpf \
-        uninstall clean linux linux-test image kind-test
+        uninstall clean linux linux-test image kind-test docs docs-serve
 
 help: ## Show this help
 	@awk 'BEGIN {FS = ":.*##"; printf "Usage: make <target> [IFACE=en0] [LISTEN=127.0.0.1:8080]\n\n"} \
@@ -151,6 +152,15 @@ interfaces: $(BIN) ## List capture interfaces
 install: $(BIN) ## Install the binary (PREFIX=/usr/local)
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 0755 $(BIN) $(DESTDIR)$(PREFIX)/bin/ids
+
+# ------------------------------------------------------------------- docs
+
+docs: ## Build the documentation site into target/book, and check its links
+	$(MDBOOK) build
+	python3 -I .github/scripts/check-links.py target/book .
+
+docs-serve: ## Serve the documentation site on localhost:3000, rebuilt on changes
+	$(MDBOOK) serve --open
 
 install-systemd: $(BIN) ## Install binary, rules, config and systemd units (Linux, as root)
 	packaging/install-systemd.sh $(BIN) $(PREFIX)
