@@ -32,6 +32,14 @@
 //! against it from its first minute, and scaling up does not itself look
 //! anomalous. A CronJob's Jobs share the CronJob's; bare pods and one-off
 //! Jobs, their namespace's ([`baseline_key`]).
+//!
+//! Each workload's **destinations** are learned too, named so that they last
+//! as pods come and go: another workload, a Service, or outside the cluster
+//! the DNS name (else the address), each with its port. Once a workload has
+//! been learned for `new_destinations_learn_secs` (a day), connecting
+//! somewhere none of its pods has before raises `ANOM-NEW-DST`, one alert a
+//! bucket listing what is new. A workload with more than
+//! [`MAX_DESTINATIONS`] is too varied for this and is left out.
 
 use crate::rules::IpList;
 use crate::window::{make_room, Cooldown, MAX_KEYS};
@@ -40,7 +48,7 @@ use ids_core::{Alert, AlertSource, DetectionKind, K8sEndpoint, Severity};
 use ids_net::names::NameCache;
 use ids_net::{FlowUpdate, Packet, Transport};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::path::Path;
@@ -141,7 +149,27 @@ pub struct Baseline {
     /// By workload in Kubernetes ([`baseline_key`]), for pods.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub workloads: BTreeMap<String, HostBaseline>,
+    /// Where each workload's pods connect to, by workload.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub destinations: BTreeMap<String, Destinations>,
 }
+
+/// The destinations a workload's pods have connected to.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Destinations {
+    /// When learning began (Unix seconds).
+    pub since: i64,
+    pub seen: BTreeSet<String>,
+    /// More than [`MAX_DESTINATIONS`]: too varied to tell what is new.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
+}
+
+/// Destinations learned per workload; past this, it is left out.
+pub const MAX_DESTINATIONS: usize = 512;
+/// Connections a host opened in a bucket, kept to name its destinations:
+/// more than enough to fill a workload's.
+const MAX_OPENED: usize = 2 * MAX_DESTINATIONS;
 
 /// Who an address belonged to at a time, in Kubernetes.
 pub type PodOf = Box<dyn FnMut(IpAddr, jiff::Timestamp) -> Option<K8sEndpoint> + Send>;
@@ -269,8 +297,14 @@ fn top<K: Copy + Ord>(map: &HashMap<K, Traffic>, m: Metric) -> Vec<(K, Traffic)>
     all
 }
 
+/// A connection a host opened, and the name the host looked its address
+/// up as, if it did.
+type Opened = HashMap<(IpAddr, Transport, u16), Option<String>>;
+
 #[derive(Default)]
 struct Bucket {
+    /// Where it opened connections to; kept only where pods are named.
+    opened: Opened,
     bytes: u64,
     packets: u64,
     flows: u64,
@@ -341,8 +375,13 @@ const ANOMALY_DAMPING: f64 = 0.1;
 impl AnomalyDetector {
     pub fn new(cfg: AnomalyConfig, vars: &BTreeMap<String, String>) -> anyhow::Result<Self> {
         let monitored = IpList::parse_str(&cfg.monitored, vars)?;
-        let mut baseline =
-            Baseline { version: 1, bucket_secs: cfg.bucket_secs, hosts: BTreeMap::new(), workloads: BTreeMap::new() };
+        let mut baseline = Baseline {
+            version: 1,
+            bucket_secs: cfg.bucket_secs,
+            hosts: BTreeMap::new(),
+            workloads: BTreeMap::new(),
+            destinations: BTreeMap::new(),
+        };
         if let Some(path) = cfg.baseline_path.as_deref().filter(|p| p.exists()) {
             let loaded =
                 Baseline::load(path).map_err(|e| anyhow::anyhow!("loading baseline {}: {e}", path.display()))?;
@@ -419,6 +458,11 @@ impl AnomalyDetector {
         let opens = flow.is_new && flow.to_server;
         tally(&mut b.peers, pkt.dst_ip, pkt.wire_len as u64, opens);
         tally(&mut b.services, Service::of(pkt, flow), pkt.wire_len as u64, opens);
+        if opens && self.pods.is_some() && self.cfg.new_destinations_learn_secs > 0 && b.opened.len() < MAX_OPENED {
+            // Named now, while the DNS answer is fresh.
+            let name = || names.lookup(pkt.src_ip, pkt.dst_ip, pkt.ts.as_second() as f64).map(str::to_string);
+            b.opened.entry((pkt.dst_ip, pkt.transport, pkt.dst_port)).or_insert_with(name);
+        }
         if opens {
             b.flows += 1;
             if b.dsts.len() < MAX_KEYS {
@@ -432,9 +476,10 @@ impl AnomalyDetector {
 
     /// Hosts and peers held in memory, for monitoring.
     pub fn tracked(&self) -> usize {
-        let bucket = |b: &Bucket| b.dsts.len() + b.peers.len() + b.services.len();
+        let bucket = |b: &Bucket| b.dsts.len() + b.peers.len() + b.services.len() + b.opened.len();
         self.baseline.hosts.len()
             + self.baseline.workloads.len()
+            + self.baseline.destinations.values().map(|d| d.seen.len()).sum::<usize>()
             + self.members.len()
             + self.buckets.values().map(bucket).sum::<usize>()
             + self.cooldown.len()
@@ -477,6 +522,20 @@ impl AnomalyDetector {
                         self.members.remove(ip);
                     }
                 }
+            }
+            // What pods connected to, as their workloads' destinations.
+            let mut fresh: BTreeMap<String, BTreeMap<String, NewDestination>> = BTreeMap::new();
+            for (ip, b) in buckets {
+                let Some((key, _)) = self.members.get(ip) else { continue };
+                for ((dst, transport, port), name) in &b.opened {
+                    let named = pod_of(*dst, end_ts).or_else(|| pod_of(*dst, start_ts));
+                    let (label, inside) = destination(named.as_ref(), name.as_deref(), *dst, *transport, *port);
+                    let d = NewDestination { src: *ip, dst: *dst, port: *port, transport: transport.name(), inside };
+                    fresh.entry(key.clone()).or_default().entry(label).or_insert(d);
+                }
+            }
+            for (key, found) in fresh {
+                self.learn_destinations(key, found, &at, out);
             }
         }
         let empty = Bucket::default();
@@ -537,6 +596,117 @@ impl AnomalyDetector {
         self.buckets.clear();
         self.cooldown.gc(now);
     }
+}
+
+impl AnomalyDetector {
+    /// Adds what a workload's pods connected to in a bucket to what it is
+    /// known to connect to, and raises an alert for what is new to it, once
+    /// learned.
+    fn learn_destinations(
+        &mut self,
+        key: String,
+        found: BTreeMap<String, NewDestination>,
+        at: &Judge,
+        out: &mut Vec<Alert>,
+    ) {
+        let all = &mut self.baseline.destinations;
+        if all.len() >= MAX_HOSTS && !all.contains_key(&key) {
+            return;
+        }
+        let since = at.end_ts.as_second();
+        let d = all.entry(key.clone()).or_insert_with(|| Destinations { since, ..Default::default() });
+        if d.full {
+            return;
+        }
+        let mut new = Vec::new();
+        for (label, nd) in found {
+            if d.seen.contains(&label) {
+                continue;
+            }
+            if d.seen.len() >= MAX_DESTINATIONS {
+                tracing::info!("{key} connects to more than {MAX_DESTINATIONS} destinations: not alerting on new ones");
+                d.full = true;
+                return;
+            }
+            d.seen.insert(label.clone());
+            new.push((label, nd));
+        }
+        let learn = self.cfg.new_destinations_learn_secs;
+        let learned = since - d.since >= learn as i64;
+        let Some((label, first)) = new.first().filter(|_| learned && !self.cfg.learn_only) else { return };
+        let outside = new.iter().any(|(_, nd)| !nd.inside);
+        let sev = if outside { Severity::Medium } else { Severity::Low };
+        let list: Vec<&str> = new.iter().map(|(label, _)| label.as_str()).collect();
+        let shown = list.iter().take(TOP).copied().collect::<Vec<_>>().join(", ");
+        let more = list.len().saturating_sub(TOP);
+        let more = if more > 0 { format!(" and {more} more") } else { String::new() };
+        let learning = jiff::Timestamp::from_second(d.since).map(|t| t.to_string()).unwrap_or_default();
+        let details: Vec<serde_json::Value> = new
+            .iter()
+            .map(|(label, nd)| {
+                serde_json::json!({
+                    "destination": label, "src_ip": nd.src, "dst_ip": nd.dst, "port": nd.port, "transport": nd.transport,
+                })
+            })
+            .collect();
+        let alert = Alert::new(
+            AlertSource::Network,
+            DetectionKind::Anomaly,
+            sev,
+            "ANOM-NEW-DST",
+            "Connection to a destination new to its workload",
+        )
+        .at(at.end_ts)
+        .src(first.src, None)
+        .dst(first.dst, (first.port != 0).then_some(first.port))
+        .proto(first.transport)
+        .tags(["anomaly", "new-destination"])
+        .description(format!(
+            "{key} connected to {} none of its pods had since {learning}: {shown}{more} (first: {label})",
+            if list.len() == 1 { "a destination".to_string() } else { format!("{} destinations", list.len()) },
+        ))
+        .detail("baseline", &key)
+        .detail("new_destinations", details)
+        .detail("learning_since", learning);
+        out.push(alert);
+    }
+}
+
+/// A destination a workload's pod connected to.
+struct NewDestination {
+    src: IpAddr,
+    dst: IpAddr,
+    port: u16,
+    transport: &'static str,
+    /// In the cluster: a pod or a Service.
+    inside: bool,
+}
+
+/// Names a destination so that it lasts as pods come and go, with its port:
+/// `workload shop/Deployment/db 5432/tcp`, `service shop/api 8080/tcp`,
+/// `api.example.com 443/tcp` (the name the pod looked up), else the
+/// address. Also whether it is in the cluster.
+fn destination(
+    k8s: Option<&K8sEndpoint>,
+    name: Option<&str>,
+    ip: IpAddr,
+    transport: Transport,
+    port: u16,
+) -> (String, bool) {
+    let (what, inside) = match k8s {
+        Some(e) => match (&e.service, baseline_key(e)) {
+            (Some(s), _) => (format!("service {}/{s}", e.namespace), true),
+            (None, Some(key)) if key.contains('/') => (format!("workload {key}"), true),
+            (None, Some(key)) => (format!("namespace {key}"), true),
+            (None, None) => (ip.to_string(), false),
+        },
+        None => (name.map_or_else(|| ip.to_string(), str::to_string), false),
+    };
+    let to = match port {
+        0 => transport.name().to_string(),
+        port => format!("{port}/{}", transport.name()),
+    };
+    (format!("{what} {to}"), inside)
 }
 
 /// When the bucket being judged ends.
@@ -794,10 +964,19 @@ mod tests {
     fn pods() -> PodOf {
         Box::new(|ip, _| {
             let s = ip.to_string();
+            if s == "10.96.0.10" {
+                return Some(K8sEndpoint {
+                    namespace: "shop".into(),
+                    service: Some("api".into()),
+                    ..Default::default()
+                });
+            }
             let workload = if s.starts_with("10.244.0.") {
                 "Deployment/checkout"
             } else if s.starts_with("10.244.9.") {
                 "Deployment/other"
+            } else if s.starts_with("10.244.5.") {
+                "StatefulSet/db"
             } else {
                 return None;
             };
@@ -843,6 +1022,136 @@ mod tests {
         }
         feed(tcp("10.0.0.99", 1, "10.0.0.1", 2, TcpFlags::SYN, t0 + 61.0), &mut out);
         out
+    }
+
+    /// Connections `(from, to, port)`, each opened once a minute for
+    /// `minutes` from minute `from`; then a packet that closes the last
+    /// bucket. Returns the new-destination alerts.
+    fn connect(det: &mut AnomalyDetector, from: u32, minutes: u32, conns: &[(&str, &str, u16)]) -> Vec<Alert> {
+        let mut flows = FlowTable::new(30.0, 10_000);
+        let mut out = Vec::new();
+        let mut feed = |p: Packet, out: &mut Vec<Alert>| {
+            let u = flows.update(&p);
+            det.on_packet(&p, &u, &NameCache::new(), out);
+        };
+        for m in from..from + minutes {
+            for (i, (src, dst, port)) in conns.iter().enumerate() {
+                let t = f64::from(m) * 60.0 + i as f64 * 0.1;
+                feed(tcp(src, 40000 + m as u16, dst, *port, TcpFlags::SYN, t), &mut out);
+            }
+        }
+        feed(tcp("10.0.0.99", 1, "10.0.0.1", 2, TcpFlags::SYN, f64::from(from + minutes) * 60.0 + 61.0), &mut out);
+        out.retain(|a| a.rule_id == "ANOM-NEW-DST");
+        out
+    }
+
+    fn learns_destinations() -> AnomalyDetector {
+        let cfg = AnomalyConfig { new_destinations_learn_secs: 600, ..cfg() };
+        let mut det = AnomalyDetector::new(cfg, &vars()).unwrap();
+        det.name_pods(pods());
+        det
+    }
+
+    #[test]
+    fn a_destination_new_to_a_workload_is_flagged_once_learned() {
+        let mut det = learns_destinations();
+        let usual = [
+            ("10.244.0.1", "93.184.216.1", 443),
+            ("10.244.0.2", "10.244.5.1", 5432),
+            ("10.244.0.1", "10.96.0.10", 8080),
+        ];
+        assert!(connect(&mut det, 0, 15, &usual).is_empty(), "learning");
+        let seen = &det.baseline.destinations["shop/Deployment/checkout"].seen;
+        let want = ["93.184.216.1 443/tcp", "service shop/api 8080/tcp", "workload shop/StatefulSet/db 5432/tcp"];
+        assert_eq!(seen.iter().map(String::as_str).collect::<Vec<_>>(), want);
+
+        // A replica never seen before, to another of db's pods: nothing new.
+        let alerts =
+            connect(&mut det, 16, 1, &[("10.244.0.7", "10.244.5.2", 5432), ("10.244.0.7", "10.96.0.10", 8080)]);
+        assert!(alerts.is_empty(), "{alerts:?}");
+
+        // Out of the cluster, somewhere new: medium.
+        let alerts = connect(&mut det, 17, 1, &[("10.244.0.1", "198.51.100.9", 22)]);
+        assert_eq!(alerts.len(), 1);
+        let a = &alerts[0];
+        assert_eq!(a.severity, Severity::Medium);
+        assert_eq!(a.src_ip, Some("10.244.0.1".parse().unwrap()));
+        assert_eq!(a.dst_ip, Some("198.51.100.9".parse().unwrap()));
+        assert_eq!(a.dst_port, Some(22));
+        assert_eq!(a.details["baseline"], "shop/Deployment/checkout");
+        assert_eq!(a.details["new_destinations"][0]["destination"], "198.51.100.9 22/tcp");
+        assert!(a.description.as_deref().unwrap().contains("shop/Deployment/checkout connected to a destination"));
+        // Once only.
+        assert!(connect(&mut det, 18, 1, &[("10.244.0.2", "198.51.100.9", 22)]).is_empty());
+
+        // In the cluster, a new port on a known workload: low, and listed
+        // together with others in one alert a bucket.
+        let alerts = connect(&mut det, 19, 1, &[("10.244.0.2", "10.244.5.3", 22), ("10.244.0.1", "10.244.5.1", 23)]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].severity, Severity::Low);
+        assert_eq!(alerts[0].details["new_destinations"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn workloads_are_learned_separately() {
+        let mut det = learns_destinations();
+        connect(&mut det, 0, 15, &[("10.244.0.1", "93.184.216.1", 443), ("10.244.9.1", "10.244.5.1", 5432)]);
+        // Where `other` goes is new to checkout.
+        let alerts = connect(&mut det, 16, 1, &[("10.244.0.1", "10.244.5.1", 5432)]);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].details["baseline"], "shop/Deployment/checkout");
+        // Addresses that are not pods have none.
+        assert!(det.baseline.destinations.keys().all(|k| k.starts_with("shop/")));
+    }
+
+    #[test]
+    fn nothing_is_new_while_learning_or_when_off() {
+        let mut det = learns_destinations();
+        connect(&mut det, 0, 1, &[("10.244.0.1", "93.184.216.1", 443)]);
+        let alerts = connect(&mut det, 5, 1, &[("10.244.0.1", "198.51.100.9", 22)]);
+        assert!(alerts.is_empty(), "still learning");
+        assert_eq!(det.baseline.destinations["shop/Deployment/checkout"].seen.len(), 2);
+
+        let cfg = AnomalyConfig { new_destinations_learn_secs: 0, ..cfg() };
+        let mut det = AnomalyDetector::new(cfg, &vars()).unwrap();
+        det.name_pods(pods());
+        connect(&mut det, 0, 15, &[("10.244.0.1", "93.184.216.1", 443)]);
+        assert!(connect(&mut det, 16, 1, &[("10.244.0.1", "198.51.100.9", 22)]).is_empty());
+        assert!(det.baseline.destinations.is_empty());
+    }
+
+    #[test]
+    fn a_workload_with_too_many_destinations_is_left_out() {
+        let mut det = learns_destinations();
+        connect(&mut det, 0, 15, &[("10.244.0.1", "93.184.216.1", 443)]);
+        let d = det.baseline.destinations.get_mut("shop/Deployment/checkout").unwrap();
+        d.seen.extend((0..MAX_DESTINATIONS).map(|n| format!("host-{n}")));
+        assert!(connect(&mut det, 16, 1, &[("10.244.0.1", "198.51.100.9", 22)]).is_empty());
+        let d = &det.baseline.destinations["shop/Deployment/checkout"];
+        assert!(d.full);
+        assert!(connect(&mut det, 17, 1, &[("10.244.0.1", "198.51.100.10", 22)]).is_empty());
+    }
+
+    #[test]
+    fn names_destinations_so_they_last() {
+        let ip: IpAddr = "10.244.5.7".parse().unwrap();
+        let pod = |workload: Option<&str>| K8sEndpoint {
+            namespace: "shop".into(),
+            pod: Some("p".into()),
+            workload: workload.map(str::to_string),
+            ..Default::default()
+        };
+        let name = |k8s: Option<&K8sEndpoint>, dns: Option<&str>, t, port| destination(k8s, dns, ip, t, port);
+        let tcp = Transport::Tcp;
+        assert_eq!(
+            name(Some(&pod(Some("StatefulSet/db"))), None, tcp, 5432),
+            ("workload shop/StatefulSet/db 5432/tcp".into(), true)
+        );
+        assert_eq!(name(Some(&pod(None)), None, tcp, 80), ("namespace shop 80/tcp".into(), true));
+        let svc = K8sEndpoint { namespace: "shop".into(), service: Some("api".into()), ..Default::default() };
+        assert_eq!(name(Some(&svc), Some("ignored"), Transport::Udp, 53), ("service shop/api 53/udp".into(), true));
+        assert_eq!(name(None, Some("api.example.com"), tcp, 443), ("api.example.com 443/tcp".into(), false));
+        assert_eq!(name(None, None, Transport::Icmp, 0), ("10.244.5.7 icmp".into(), false));
     }
 
     #[test]
@@ -939,9 +1248,15 @@ mod tests {
         det.save_baseline().unwrap();
         let loaded = Baseline::load(&path).unwrap();
         assert!(loaded.workloads.contains_key("shop/Deployment/checkout"));
+        assert_eq!(
+            loaded.destinations["shop/Deployment/checkout"],
+            det.baseline.destinations["shop/Deployment/checkout"]
+        );
+        assert!(loaded.destinations["shop/Deployment/checkout"].seen.contains("93.184.216.1 443/tcp"));
         // A baseline saved before workloads existed still loads.
         std::fs::write(&path, r#"{"version": 1, "bucket_secs": 60, "hosts": {}}"#).unwrap();
-        assert!(Baseline::load(&path).unwrap().workloads.is_empty());
+        let old = Baseline::load(&path).unwrap();
+        assert!(old.workloads.is_empty() && old.destinations.is_empty());
     }
 
     #[test]
