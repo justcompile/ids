@@ -481,6 +481,10 @@ pub struct AnomalyConfig {
     /// Learn only, never alert.
     pub learn_only: bool,
     pub cooldown_secs: u64,
+    /// In Kubernetes, alert when a workload connects somewhere none of its
+    /// pods has before, once its destinations have been learned for this
+    /// long. 0 turns it off.
+    pub new_destinations_learn_secs: u64,
 }
 
 impl Default for AnomalyConfig {
@@ -495,6 +499,7 @@ impl Default for AnomalyConfig {
             baseline_path: None,
             learn_only: false,
             cooldown_secs: 900,
+            new_destinations_learn_secs: 86_400,
         }
     }
 }
