@@ -1,13 +1,13 @@
 name: Docs
 
-# Builds the documentation site from docs/ with mdBook, and checks its links.
+# Builds the documentation site from docs/ with VitePress, and checks its links.
 # Pushes to main publish it on GitHub Pages: https://justcompile.github.io/ids/
 on:
   push:
     branches: [main]
-    paths: [docs/**, book.toml, config/ids.example.toml, .github/scripts/check-links.py, .github/workflows/docs.yml]
+    paths: [docs/**, config/ids.example.toml, .github/scripts/check-links.py, .github/workflows/docs.yml]
   pull_request:
-    paths: [docs/**, book.toml, config/ids.example.toml, .github/scripts/check-links.py, .github/workflows/docs.yml]
+    paths: [docs/**, config/ids.example.toml, .github/scripts/check-links.py, .github/workflows/docs.yml]
   workflow_dispatch:
 
 permissions:
@@ -24,15 +24,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: taiki-e/install-action@v2
+      - uses: actions/setup-node@v7
         with:
-          tool: mdbook@0.5.4
-      - run: mdbook build
-      - run: python3 -I .github/scripts/check-links.py target/book .
+          node-version: 24
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - run: npm ci --no-audit --no-fund
+        working-directory: docs
+      - run: npm run build
+        working-directory: docs
+      - run: python3 -I .github/scripts/check-links.py docs/.vitepress/dist .
       - if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: actions/upload-pages-artifact@v5
         with:
-          path: target/book
+          path: docs/.vitepress/dist
 
   deploy:
     name: Deploy

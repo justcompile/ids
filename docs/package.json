@@ -1,0 +1,17 @@
+{
+  "name": "ids-docs",
+  "private": true,
+  "description": "The ids documentation site, built with VitePress: make docs",
+  "type": "module",
+  "scripts": {
+    "dev": "vitepress dev",
+    "build": "vitepress build",
+    "preview": "vitepress preview"
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  },
+  "overrides": {
+    "vite": "6.4.6"
+  }
+}
