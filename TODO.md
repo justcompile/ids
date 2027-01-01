@@ -10,7 +10,7 @@ Effort: **S** = hours, **M** = a day or two, **L** = a week or more.
 - **`sched_process_exec`, as a raw tracepoint.** It fires once a program has loaded, in the new program, so failed `execve` calls never appear. A raw tracepoint attaches through `bpf()` alone; an ordinary one needs `perf_event_open`, which Debian refuses without `CAP_SYS_ADMIN` (`perf_event_paranoid = 3`).
 - **Arguments from the new process's memory** (`mm->arg_start..arg_end`), which the kernel has just written. Reading them from the caller on the way into `execve` failed for most programs (`EFAULT`): pages the child has not touched since `fork` cannot be read from eBPF.
 - **Offsets from the kernel's BTF, not CO-RE.** aya cannot relocate field accesses in Rust eBPF programs, so `crates/ids-host/src/btf.rs` finds the offsets and they are set as globals when loading. Tracepoint record layouts differ too: Red Hat's common header is 4 bytes longer.
-- **aya 0.14 with aya-ebpf 0.2.1**: 0.15 and later need Rust 1.98. The object is committed (`make ebpf`), checked by CI.
+- **aya 0.16 with aya-ebpf 0.2.1** (aya needs Rust 1.98, the minimum since January 2027). The object is committed (`make ebpf`), checked by CI.
 
 Tested in the Lima VMs (below), with the agent under the systemd unit:
 
