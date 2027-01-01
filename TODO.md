@@ -99,7 +99,7 @@ The collector's list of remote sensors is capped at 1024, dropping the one heard
 - [ ] **STIX/TAXII and CSV intel feeds** (M). Read TAXII 2.1 collections and abuse.ch's CSV/JSON exports directly, and URL indicators (match HTTP requests by host and path).
 - [ ] **More protocol parsers** (M each). SSH banners (client versions/tools), SMB (lateral movement, PsExec), SMTP, ICMP payload heuristics.
 - [ ] **Snort/Suricata rule import** (L). Translate the common subset (`content`, `pcre`, `flags`, `threshold`, ports/IPs) so community rule sets can be reused.
-- [ ] **Anomaly model improvements** (M). Time-of-day/day-of-week seasonality, extra metrics (DNS query volume, first-seen destinations, new listening ports), and per-host "never seen before" peer detection.
+- [ ] **Anomaly model improvements** (M). Time-of-day/day-of-week seasonality, extra metrics (DNS query volume, first-seen destinations (done for workloads in Kubernetes: `ANOM-NEW-DST`), new listening ports), and per-host "never seen before" peer detection.
 - [ ] **Real-time FIM without eBPF** (M). inotify / FSEvents instead of periodic scans, keeping the scan as a periodic reconciliation.
 - [x] **MITRE ATT&CK mapping** (S). Technique IDs (`T1046`, `T1110`, ...) in the tags of rules and behaviour detectors, linked from the dashboard.
 
@@ -124,6 +124,6 @@ The collector's list of remote sensors is capped at 1024, dropping the one heard
 
 ## 6. Platform support
 
-- [ ] **Kubernetes** (L). An agent DaemonSet alongside any CNI, pod identity from cgroups and the API on alerts and records, a Helm chart, and Cilium's Hubble as an input. Design and phases: [docs/design/kubernetes.md](docs/design/kubernetes.md). Phases 1 (pod identity) and 2 (the image, the chart and `make kind-test` on kindnet and Calico in CI) are done; phase 3 is under way: addresses are named (`src_k8s`, `dst_k8s`): by the agent for its node's pods and Services, by the collector for pods on other nodes. Suppressions take names in Kubernetes, and a collector applies its own; pods are profiled by workload for anomalies. Left in phase 3: Kubernetes fields in rules (names are added after detection), first-seen destinations by workload, and faster adapting after a rollout.
+- [ ] **Kubernetes** (L). An agent DaemonSet alongside any CNI, pod identity from cgroups and the API on alerts and records, a Helm chart, and Cilium's Hubble as an input. Design and phases: [docs/design/kubernetes.md](docs/design/kubernetes.md). Phases 1 (pod identity) and 2 (the image, the chart and `make kind-test` on kindnet and Calico in CI) are done; phase 3 is under way: addresses are named (`src_k8s`, `dst_k8s`): by the agent for its node's pods and Services, by the collector for pods on other nodes. Suppressions take names in Kubernetes, and a collector applies its own; pods are profiled by workload for anomalies, and a workload connecting somewhere new raises `ANOM-NEW-DST`. Left in phase 3: Kubernetes fields in rules (names are added after detection), and faster adapting after a rollout.
 - [ ] **Windows host agent** (L). Event Log (4625/4624 logons, 4688 process creation), registry Run keys as persistence paths, Npcap for capture.
 - [ ] **IPv6 coverage review** (S). Decoding and rules handle IPv6; check the behaviour detectors and synth scenarios exercise it too.

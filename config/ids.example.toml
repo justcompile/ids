@@ -135,6 +135,10 @@ monitored = "$HOME_NET"
 # baseline_path = "anomaly-baseline.json"
 learn_only = false
 cooldown_secs = 900
+# In Kubernetes, alert when a workload connects somewhere none of its pods
+# has before (ANOM-NEW-DST), once its destinations have been learned for this
+# long. 0 turns it off.
+new_destinations_learn_secs = 86400
 
 # Threat-intel lists: one IP, CIDR, domain or JA4 per line (hosts-file lines
 # and # / ; comments are fine). See `ids intel --help`.

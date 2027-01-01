@@ -369,9 +369,15 @@ The complications:
      pod's address loses its baseline per address. An idle pod is sampled
      as idle while it lasts, for up to 10 buckets. Baselines by workload
      are saved with the others.
-   - Left for later: first-seen destinations by workload, and adapting
-     faster after a rollout (which needs the ReplicaSet or image in the
-     pod's names).
+   - First-seen destinations by workload: done. A workload's destinations
+     are named to last: another workload, a Service, or outside the cluster
+     the DNS name the pod looked up, else the address; each with its port.
+     After `new_destinations_learn_secs` (a day) of learning, a new one
+     raises `ANOM-NEW-DST`: one alert a bucket per workload, medium outside
+     the cluster and low inside. A workload with more than 512 is left out.
+     Learned destinations are saved with the baselines.
+   - Left for later: adapting faster after a rollout (which needs the
+     ReplicaSet or image in the pod's names).
 
    Done when a pod replaced by a new replica is judged against its
    workload's baseline from its first minute.
