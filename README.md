@@ -73,7 +73,7 @@ make check         # fmt check + clippy (with and without libpcap) + tests + rul
 make docs          # build the documentation site (needs Node.js), and check its links
 ```
 
-Requires Rust 1.95 or newer. More in [Development](docs/development.md); planned work is in [TODO.md](TODO.md).
+Requires Rust 1.98 or newer. More in [Development](docs/development.md); planned work is in [TODO.md](TODO.md).
 
 ## Acknowledgements
 

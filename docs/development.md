@@ -12,7 +12,7 @@ make linux         # build for any Linux distribution, in a container
 make linux-test    # run that build on each supported distribution
 ```
 
-Requires Rust 1.95 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev` (`libpcap-devel` on Red Hat-style distributions).
+Requires Rust 1.98 or newer (`rust-version` in `Cargo.toml`); on Linux, live capture also needs `libpcap-dev` (`libpcap-devel` on Red Hat-style distributions).
 
 ## Linux builds
 

@@ -24,6 +24,13 @@ dnf install -y -q --disablerepo='*' --enablerepo=baseos,appstream --setopt=insta
 if ! command -v cargo >/dev/null; then
     curl -sSfL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
 fi
+# A toolchain kept from an earlier build may be older than the workspace
+# needs (`rust-version`, raised from time to time).
+need=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' "$src/Cargo.toml")
+have=$(rustc --version | cut -d' ' -f2)
+if [ "$(printf '%s\n%s\n' "$need" "$have" | sort -V | head -1)" != "$need" ]; then
+    rustup update --no-self-update stable >/dev/null
+fi
 
 # Only what capturing from Linux interfaces needs: every optional feature
 # (D-Bus, RDMA, USB, ...) would add a library to depend on.
